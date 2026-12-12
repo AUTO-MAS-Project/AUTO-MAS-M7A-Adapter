@@ -166,7 +166,9 @@ class M7AWorker(AutoProxyWorker):
         """跑完结果收尾并忽略后续取消，返回期间是否收到过取消。
 
         收尾里的字段写入与 ``commit()`` 必须一次做完；宿主再次取消只应推迟
-        上抛，不能留下「字段已改、提交没做」的半截状态。
+        上抛，不能留下「字段已改、提交没做」的半截状态。收尾自身抛错也不
+        能从循环里冒出：``swallow_errors`` 时只记日志，否则会把「用户停止」
+        换成「异常」上抛给宿主。
         """
 
         task = asyncio.ensure_future(coro)
@@ -177,6 +179,11 @@ class M7AWorker(AutoProxyWorker):
             except asyncio.CancelledError:
                 interrupted = True
                 continue
+            except BaseException:  # noqa: BLE001 - 收尾异常统一在下面处理
+                # 内层协程抛错时 ``asyncio.shield`` 会直接重抛该异常，而循环
+                # 只打算忽略取消：不在这里上抛，退出循环后按 ``task.exception()``
+                # 与 ``swallow_errors`` 决定记日志还是重抛。
+                break
         if task.cancelled():
             if not swallow_errors:
                 raise asyncio.CancelledError

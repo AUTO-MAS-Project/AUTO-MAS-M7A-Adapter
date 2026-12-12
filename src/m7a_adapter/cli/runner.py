@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -31,6 +31,8 @@ logger = get_logger("三月七运行")
 
 STOP_GRACE_SECONDS = 60.0
 CONTROL_TIMEOUT_SECONDS = 30.0
+STOP_LOOKUP_ATTEMPTS = 4
+STOP_LOOKUP_DELAY_SECONDS = 1.5
 TAIL_LINES = 60
 
 _SUCCESS_STATUS = {"success"}
@@ -39,6 +41,9 @@ _SUCCESS_STATUS = {"success"}
 # 这是把「本次 m7a.exe 启动的运行」与当前锁持有者区分开的唯一可靠来源：
 # 查询 ``active_run`` 拿到的是当时的持锁者，可能是另一个独立启动的运行。
 _LAUNCH_RUN_ID_RE = re.compile(r"^\[m7a\].*运行编号\s*(\d{8}-\d{6}-[0-9a-f]{4})")
+
+#: 进程创建时间的比较容差，与上游 ``is_process_alive`` 的口径一致。
+_CREATE_TIME_TOLERANCE = 1.0
 
 
 @dataclass(frozen=True)
@@ -144,10 +149,52 @@ async def _run_still_running(root: Path, run_id: str) -> bool:
     return False
 
 
+def _is_own_process(active: dict[str, Any], identity: Mapping[str, object]) -> bool:
+    """锁持有者是否就是本次启动的子进程；PID 相同且创建时间一致才算。"""
+
+    pid = identity.get("pid")
+    if not pid or active.get("pid") != pid:
+        return False
+    expected = identity.get("create_time")
+    actual = active.get("pid_create_time")
+    if expected is None or actual is None:
+        # 创建时间缺失时无法排除 PID 复用，宁可不停错任务。
+        return False
+    try:
+        return abs(float(actual) - float(expected)) < _CREATE_TIME_TOLERANCE
+    except (TypeError, ValueError):
+        return False
+
+
+async def _resolve_own_run_id(root: Path, identity: Mapping[str, object]) -> str:
+    """已提权直启时上游不打印编号：用子进程身份核对锁持有者再取号。
+
+    只接受 PID 与创建时间都对得上的持锁记录；锁属于别的运行就返回空，
+    调用方据此不发停止指令。
+    """
+
+    if not identity.get("pid"):
+        return ""
+    for attempt in range(STOP_LOOKUP_ATTEMPTS):
+        try:
+            snapshot = await probe.status_fresh(root)
+        except Exception as error:  # noqa: BLE001 - 查询失败按无法确认处理
+            logger.warning(f"读取三月七当前运行失败：{error}")
+            return ""
+        active = snapshot.active_run or {}
+        if _is_own_process(active, identity):
+            run_id = str(active.get("run_id") or "")
+            if run_id:
+                return run_id
+        if attempt + 1 < STOP_LOOKUP_ATTEMPTS:
+            await asyncio.sleep(STOP_LOOKUP_DELAY_SECONDS)
+    return ""
+
+
 async def request_stop(root: Path, run_id: str) -> bool:
     """向 ``run_id`` 发送停止指令；返回是否已发出。
 
-    ``run_id`` 必须是本次 ``m7a.exe`` 启动时打印的运行编号，不能是当前锁持有者：
+    ``run_id`` 必须是本次 ``m7a.exe`` 启动产生的运行编号，不能是当前锁持有者：
     另一个独立启动的运行可能刚接锁，停它等于停错任务。没有编号就不发指令，
     由调用方在宽限期结束后自行回收进程。
     """
@@ -163,7 +210,8 @@ async def request_stop(root: Path, run_id: str) -> bool:
         timeout=CONTROL_TIMEOUT_SECONDS,
     )
     if result.returncode != EXIT_OK:
-        logger.warning(
+        # 调用方在宽限期内重试，逐次记录原因；上游写盘前后都会走到这里。
+        logger.info(
             f"三月七停止指令未确认（退出码 {result.returncode}）："
             f"{(result.stdout or result.stderr).strip()[:300]}"
         )
@@ -281,18 +329,34 @@ async def run_target(
     args = target.cli_args()
     logger.info(f"三月七启动：{executable.name} {' '.join(args)}")
 
-    # 本次运行的编号，只来自启动输出。停止、补发与结算都只认它。
+    # 本次运行的编号：优先取启动输出，其次（已提权直启、上游不打印）用子进程
+    # 身份核对锁持有者后取得。停止、补发与结算都只认它。
     launched: dict[str, str] = {}
+    # 本次子进程的 PID 与创建时间，用于直启模式核对归属。
+    identity: dict[str, object] = {}
+
+    def remember_process(pid: int) -> None:
+        identity["pid"] = pid
+        try:
+            import psutil
+
+            identity["create_time"] = psutil.Process(pid).create_time()
+        except Exception as error:  # noqa: BLE001 - 拿不到创建时间就不做直启取号
+            logger.warning(f"无法确认本次进程的创建时间：{error}")
+
+    def record_run_id(run_id: str) -> None:
+        if not run_id or launched.get("run_id"):
+            return
+        launched["run_id"] = run_id
+        if on_run_id is not None:
+            on_run_id(run_id)
 
     def sniff_launch_id(line: str) -> None:
         if launched.get("run_id"):
             return
         match = _LAUNCH_RUN_ID_RE.match(line.strip())
-        if match is None:
-            return
-        launched["run_id"] = match.group(1)
-        if on_run_id is not None:
-            on_run_id(launched["run_id"])
+        if match is not None:
+            record_run_id(match.group(1))
 
     async def relay(line: str) -> None:
         sniff_launch_id(line)
@@ -301,6 +365,28 @@ async def run_target(
         outcome = on_line(line)
         if asyncio.iscoroutine(outcome):
             await outcome
+
+    #: 本次尝试的身份核对结果：查不到就缓存「无法确认」，停止派发在宽限期内
+    #: 重试时不再反复重查 --status（启动输出稍后打印出编号时仍优先用编号）。
+    unresolved = {"logged": False, "cached": False}
+
+    async def stop_this_run() -> bool:
+        run_id = launched.get("run_id", "")
+        if not run_id:
+            if unresolved["cached"]:
+                return False
+            # 已提权直启：上游不会打印编号，用本次进程身份核对锁持有者。
+            run_id = await _resolve_own_run_id(root, identity)
+            # 查询期间启动输出可能已经打印出编号：那就用它，别再看锁持有者。
+            run_id = run_id or launched.get("run_id", "")
+            if not run_id:
+                unresolved["cached"] = True
+                if not unresolved["logged"]:
+                    unresolved["logged"] = True
+                    logger.warning("未能确认本次运行的编号，不向当前持锁者发送停止指令")
+                return False
+            record_run_id(run_id)
+        return await request_stop(root, run_id)
 
     raw = await run_raw(
         executable,
@@ -311,12 +397,14 @@ async def run_target(
         on_line=relay,
         stop_event=stop_event,
         # 停止与超时都先请上游自己收尾：杀入口进程停不掉它拉起的管理员进程。
-        # 只停本次启动的运行；还没拿到编号时宁可不停，也不停当前持锁者。
-        on_stop_requested=lambda: request_stop(root, launched.get("run_id", "")),
+        # 只停本次启动的运行；无法确认归属时宁可不停，也不停当前持锁者。
+        # 上游打印编号时运行记录往往还没写盘，被拒绝由 run_raw 在宽限内重试。
+        on_stop_requested=stop_this_run,
         stop_grace=STOP_GRACE_SECONDS,
         # 用户停止走宿主取消，不会经过 stop_event 分支；取消清理的宽限必须
         # 与普通停止一致，不能退回到 25 秒默认值就杀进程。
         cancel_stop_budget=STOP_GRACE_SECONDS,
+        on_process_started=remember_process,
     )
     record = _last_record(raw.stdout)
     result = _judge(raw, record, stop_requested=raw.stop_requested)

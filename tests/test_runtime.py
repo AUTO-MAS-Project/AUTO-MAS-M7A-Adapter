@@ -816,6 +816,86 @@ async def test_cancellation_never_borrows_unrelated_success_record(
     assert notified.success is False and notified.stopped is True
 
 
+@pytest.mark.asyncio
+async def test_run_protected_swallows_settlement_failure(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """收尾自身抛错：swallow_errors 时只记日志，不从循环里冒出。"""
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, _, _, _ = _worker(monkeypatch, scripts, sid, root, user_id)
+
+    async def failing_settlement():
+        raise OSError("config commit failed")
+
+    # 没有取消：失败被吞掉，函数正常返回「未收到取消」。
+    assert (
+        await worker._run_protected(failing_settlement(), swallow_errors=True) is False
+    )
+    # swallow_errors=False：失败原样重抛，调用方照常感知。
+    with pytest.raises(OSError):
+        await worker._run_protected(failing_settlement(), swallow_errors=False)
+
+
+@pytest.mark.asyncio
+async def test_run_protected_cancellation_with_failing_settlement(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """收尾进行中宿主取消、收尾随后失败：吞掉失败，返回「收到过取消」。
+
+    ``asyncio.shield`` 在内层协程抛错时直接重抛该异常；若不处理，收尾失败
+    会取代原本的取消路径，把「用户停止」变成「异常」。
+    """
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, _, _, _ = _worker(monkeypatch, scripts, sid, root, user_id)
+
+    started = asyncio.Event()
+
+    async def failing_settlement():
+        started.set()
+        await asyncio.sleep(0.05)
+        raise OSError("config commit failed")
+
+    outer = asyncio.create_task(
+        worker._run_protected(failing_settlement(), swallow_errors=True)
+    )
+    await asyncio.wait_for(started.wait(), timeout=5)
+    outer.cancel()
+    # 收尾失败只记日志；返回值仍如实表示「期间收到过取消」。
+    assert await asyncio.wait_for(outer, timeout=5) is True
+
+
+@pytest.mark.asyncio
+async def test_cancellation_with_failing_settlement_reports_user_stop(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """结算写入失败：main_logic 仍原样上抛取消，不把「用户停止」换成异常。"""
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, user_entry, node, _ = _worker(monkeypatch, scripts, sid, root, user_id)
+
+    async def cancelled_run(root_path, target, **kwargs):
+        raise asyncio.CancelledError
+
+    send_result = AsyncMock(return_value=None)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.run_target", cancelled_run)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.send_result", send_result)
+
+    async def broken_record_user_state(*args, **kwargs):
+        raise OSError("config commit failed")
+
+    monkeypatch.setattr(worker.expander, "record_user_state", broken_record_user_state)
+
+    # 取消原样上抛交给宿主收尾；结算失败只记日志，不改变上抛的异常类型。
+    with pytest.raises(asyncio.CancelledError):
+        await worker.main_logic()
+    assert user_entry.Data.LastStatus == "已取消"
+
+
 def test_record_for_run_matches_by_id_only():
     """摘要没有父子字段：只能按编号精确匹配，不能按顺序挑。"""
 

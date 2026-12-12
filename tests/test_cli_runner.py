@@ -21,6 +21,7 @@ from m7a_adapter.cli.errors import (
     exit_reason,
     is_retryable_exit,
 )
+from m7a_adapter.cli.probe import UpstreamStatus
 from m7a_adapter.cli.process import (
     RawProcessResult,
     base_env,
@@ -627,6 +628,257 @@ async def test_run_target_never_stops_another_runs_lock_holder(
 
 
 @pytest.mark.asyncio
+async def test_run_target_admin_direct_stops_own_run_by_process_identity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """已是管理员时上游不打印编号：用本次子进程 PID + 创建时间核对后取号再停。"""
+
+    from m7a_adapter.cli import runner
+
+    root = tmp_path / "m7a"
+    root.mkdir()
+    (root / "m7a.exe").write_text("placeholder", encoding="utf-8")
+    stopped: list[str] = []
+    seen: list[str] = []
+
+    async def fake_request_stop(_root, run_id):
+        stopped.append(run_id)
+        return True
+
+    class FakeProcess:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+
+        def create_time(self) -> float:
+            return 111.0
+
+    class FakePsutil:
+        Process = FakeProcess
+
+    async def fake_status(_root):
+        # 锁持有者正是本次子进程：PID 与创建时间都一致。
+        return UpstreamStatus(
+            active_run={
+                "run_id": "20261212-101010-bbbb",
+                "pid": 4242,
+                "pid_create_time": 111.0,
+            }
+        )
+
+    async def fake_run_raw(_executable, _args, **kwargs):
+        kwargs["on_process_started"](4242)
+        # 直启模式没有启动输出里的编号。
+        stopped_id = await kwargs["on_stop_requested"]()
+        assert stopped_id is True
+        return _raw("", rc=0, stop_requested=True)
+
+    async def still_running(_root, run_id):
+        return False
+
+    monkeypatch.setitem(sys.modules, "psutil", FakePsutil)
+    monkeypatch.setattr(runner, "request_stop", fake_request_stop)
+    monkeypatch.setattr(runner, "run_raw", fake_run_raw)
+    monkeypatch.setattr(
+        runner,
+        "probe",
+        type(
+            "P",
+            (),
+            {
+                "status_fresh": staticmethod(fake_status),
+                "invalidate": staticmethod(lambda *_a: None),
+            },
+        ),
+    )
+    monkeypatch.setattr(runner, "_run_still_running", still_running)
+
+    await run_target(
+        root,
+        RunTarget(kind="Task", task="routine"),
+        timeout_seconds=60,
+        on_run_id=seen.append,
+    )
+    assert stopped == ["20261212-101010-bbbb"]
+    # 结算也能拿到同一编号。
+    assert seen == ["20261212-101010-bbbb"]
+
+
+@pytest.mark.asyncio
+async def test_run_target_admin_direct_never_stops_foreign_lock(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """直启时锁属于别的进程（PID 不同）：确认不了归属就不发停止指令。"""
+
+    from m7a_adapter.cli import runner
+
+    root = tmp_path / "m7a"
+    root.mkdir()
+    (root / "m7a.exe").write_text("placeholder", encoding="utf-8")
+    stops: list[str] = []
+
+    async def fake_request_stop(_root, run_id):
+        stops.append(run_id)
+        return True
+
+    class FakeProcess:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+
+        def create_time(self) -> float:
+            return 222.0
+
+    async def foreign_status(_root):
+        # 锁持有者是另一个进程（B）。
+        return UpstreamStatus(
+            active_run={"run_id": "run-B", "pid": 9999, "pid_create_time": 222.0}
+        )
+
+    async def fake_run_raw(_executable, _args, **kwargs):
+        kwargs["on_process_started"](4242)
+        assert await kwargs["on_stop_requested"]() is False
+        return _raw("", rc=0, timed_out=True)
+
+    monkeypatch.setitem(sys.modules, "psutil", type("P", (), {"Process": FakeProcess}))
+    monkeypatch.setattr(runner, "request_stop", fake_request_stop)
+    monkeypatch.setattr(runner, "run_raw", fake_run_raw)
+    monkeypatch.setattr(
+        runner,
+        "probe",
+        type(
+            "P",
+            (),
+            {
+                "status_fresh": staticmethod(foreign_status),
+                "invalidate": staticmethod(lambda *_a: None),
+            },
+        ),
+    )
+    monkeypatch.setattr(runner, "STOP_LOOKUP_ATTEMPTS", 1)
+
+    await run_target(root, RunTarget(kind="Task", task="routine"), timeout_seconds=60)
+    assert stops == []
+
+
+@pytest.mark.asyncio
+async def test_run_target_admin_direct_caches_unresolved_identity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """直启取号失败：缓存「本次尝试无法确认身份」，重试不再重查 --status。
+
+    停止派发会在宽限期内按间隔重试；本次尝试确认不了运行身份时反复重查
+    --status 没有意义：缓存失败后直接返回 False。启动输出稍后打印出编号
+    时仍优先用编号发停止。
+    """
+
+    from m7a_adapter.cli import runner
+
+    root = tmp_path / "m7a"
+    root.mkdir()
+    (root / "m7a.exe").write_text("placeholder", encoding="utf-8")
+    stopped: list[str] = []
+    probes: list[int] = []
+
+    async def fake_request_stop(_root, run_id):
+        stopped.append(run_id)
+        return True
+
+    class FakeProcess:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+
+        def create_time(self) -> float:
+            return 111.0
+
+    async def fake_status(_root):
+        probes.append(1)
+        return UpstreamStatus(active_run={})  # 锁迟迟没写盘
+
+    async def fake_run_raw(_executable, _args, **kwargs):
+        kwargs["on_process_started"](4242)
+        # 第一次：锁还没写盘，取号失败并缓存「无法确认」。
+        assert await kwargs["on_stop_requested"]() is False
+        # 重试：不再重查 --status，直接返回 False。
+        assert await kwargs["on_stop_requested"]() is False
+        assert len(probes) == 1
+        # 启动输出稍后打印出编号：仍优先用编号发停止。
+        await kwargs["on_line"](
+            "[m7a] 运行任务需要管理员权限，请在 UAC 弹窗中选择「是」。"
+            "运行编号 20261212-101010-abcd"
+        )
+        assert await kwargs["on_stop_requested"]() is True
+        return _raw("", rc=0, stop_requested=True)
+
+    async def still_running(_root, _run_id):
+        return False
+
+    monkeypatch.setitem(sys.modules, "psutil", type("P", (), {"Process": FakeProcess}))
+    monkeypatch.setattr(runner, "request_stop", fake_request_stop)
+    monkeypatch.setattr(runner, "run_raw", fake_run_raw)
+    monkeypatch.setattr(runner, "STOP_LOOKUP_ATTEMPTS", 1)
+    monkeypatch.setattr(
+        runner,
+        "probe",
+        type(
+            "P",
+            (),
+            {
+                "status_fresh": staticmethod(fake_status),
+                "invalidate": staticmethod(lambda *_a: None),
+            },
+        ),
+    )
+    monkeypatch.setattr(runner, "_run_still_running", still_running)
+
+    await run_target(root, RunTarget(kind="Task", task="routine"), timeout_seconds=60)
+    assert stopped == ["20261212-101010-abcd"]
+
+
+@pytest.mark.asyncio
+async def test_run_target_stop_retries_reuse_launch_id_until_accepted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """运行记录写盘前点停：重试必须沿用启动编号，不重新取号。"""
+
+    from m7a_adapter.cli import runner
+
+    root = tmp_path / "m7a"
+    root.mkdir()
+    (root / "m7a.exe").write_text("placeholder", encoding="utf-8")
+    attempts: list[str] = []
+    seen: list[str] = []
+
+    async def fake_request_stop(_root, run_id):
+        attempts.append(run_id)
+        return len(attempts) >= 3  # 前两次：运行记录还没写盘
+
+    async def fake_run_raw(_executable, _args, **kwargs):
+        await kwargs["on_line"](
+            "[m7a] 运行任务需要管理员权限，请在 UAC 弹窗中选择「是」。"
+            "运行编号 20261212-101010-abcd"
+        )
+        assert await kwargs["on_stop_requested"]() is False
+        assert await kwargs["on_stop_requested"]() is False
+        assert await kwargs["on_stop_requested"]() is True
+        return _raw("", rc=0, stop_requested=True)
+
+    async def still_running(_root, _run_id):
+        return False
+
+    monkeypatch.setattr(runner, "request_stop", fake_request_stop)
+    monkeypatch.setattr(runner, "run_raw", fake_run_raw)
+    monkeypatch.setattr(runner, "_run_still_running", still_running)
+
+    await run_target(
+        root,
+        RunTarget(kind="Task", task="routine"),
+        timeout_seconds=60,
+        on_run_id=seen.append,
+    )
+    assert attempts == ["20261212-101010-abcd"] * 3
+    assert seen == ["20261212-101010-abcd"]
+
+
+@pytest.mark.asyncio
 async def test_run_target_forwards_same_grace_to_cancel_cleanup(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -720,6 +972,102 @@ async def test_stop_requested_but_upstream_still_running_is_not_success(
     assert result.success is False
     assert result.stopped is False
     assert "仍在运行" in result.message
+
+
+@pytest.mark.asyncio
+async def test_run_raw_cancel_retries_stop_until_run_record_ready(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """打印编号后立即点停：运行记录还没写盘，停止指令被拒后要继续重试。
+
+    上游入口先打印运行编号、再拉起管理员进程，运行记录要等管理员进程启动后
+    才写盘。编号刚打印时 ``--control stop`` 会被直接拒绝；只补一次仍可能太早，
+    必须在宽限期内沿用同一编号重试。
+    """
+
+    script = tmp_path / "late_record.py"
+    stop_marker = tmp_path / "stop.marker"
+    exit_marker = tmp_path / "exit.marker"
+    script.write_text(
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "stop = Path(sys.argv[1]); done = Path(sys.argv[2])\n"
+        "print('[m7a] 运行任务需要管理员权限，请在 UAC 弹窗中选择「是」。"
+        "运行编号 20261212-101010-abcd', flush=True)\n"
+        "while not stop.exists():\n"
+        "    time.sleep(0.02)\n"
+        "done.write_text('ok', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("m7a_adapter.cli.process._STOP_RETRY_SECONDS", 0.02)
+    launch_printed = asyncio.Event()
+    attempts: list[int] = []
+
+    def on_line(line: str) -> None:
+        if "运行编号" in line:
+            launch_printed.set()
+
+    async def on_stop() -> bool:
+        attempts.append(1)
+        if len(attempts) < 3:
+            return False  # 运行记录还没写盘，上游拒绝
+        stop_marker.write_text("stop", encoding="utf-8")
+        return True
+
+    task = asyncio.create_task(
+        run_raw(
+            Path(sys.executable),
+            [str(script), str(stop_marker), str(exit_marker)],
+            cwd=tmp_path,
+            env=base_env(),
+            timeout=120,
+            on_line=on_line,
+            on_stop_requested=on_stop,
+            cancel_stop_budget=5.0,
+        )
+    )
+    await asyncio.wait_for(launch_printed.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(attempts) == 3
+    # 受理后上游自行收尾退出：没有被提前杀进程树。
+    assert exit_marker.read_text(encoding="utf-8") == "ok"
+
+
+@pytest.mark.asyncio
+async def test_run_raw_stop_retry_gives_up_when_child_exits(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """入口进程已退出就不再重试停止，不能把宽限期耗光。"""
+
+    script = tmp_path / "short.py"
+    script.write_text("import time\ntime.sleep(0.4)\n", encoding="utf-8")
+    monkeypatch.setattr("m7a_adapter.cli.process._STOP_RETRY_SECONDS", 0.02)
+    calls: list[int] = []
+
+    async def on_stop() -> bool:
+        calls.append(1)
+        return False
+
+    task = asyncio.create_task(
+        run_raw(
+            Path(sys.executable),
+            [str(script)],
+            cwd=tmp_path,
+            env=base_env(),
+            timeout=120,
+            on_stop_requested=on_stop,
+            cancel_stop_budget=30.0,
+        )
+    )
+    await asyncio.sleep(0.2)
+    started = time.monotonic()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert time.monotonic() - started < 5.0
+    assert len(calls) >= 2
 
 
 @pytest.mark.asyncio
