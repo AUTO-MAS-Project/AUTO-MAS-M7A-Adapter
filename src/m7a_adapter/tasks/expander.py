@@ -7,7 +7,7 @@ from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 
-from auto_mas_core import ScriptSkip, UserExpander
+from auto_mas_core import DeviceHandle, ScriptSkip, UserExpander
 from auto_mas_core.host.core import Config
 from auto_mas_core.host.services import script_install
 from auto_mas_core.host.utils import get_logger
@@ -32,30 +32,30 @@ AUTO_UPDATE_TIMEOUT = 3600.0
 class M7AExpander(UserExpander[M7AConfig]):
     """一个三月七安装目录串行执行其账号；不接管游戏与切号。"""
 
-    def __init__(self, script, config):
-        super().__init__(script, config)
+    def __init__(self, script, config, *, device: DeviceHandle | None = None):
+        # 宿主 5.10.0b2.dev2 起按 ``expander_class(script, config, device=...)``
+        # 构造 L3；本专项不绑游戏，句柄恒为 None，但签名必须接住。
+        super().__init__(script, config, device=device)
         self._access = ExitStack()
-        self._stop_event: asyncio.Event | None = None
         self._root: Path | None = None
         self._auto_update_done = False
         self._pending_logs: list[str] = []
         self.begin_time = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
-    @property
-    def stop_event(self) -> asyncio.Event:
-        if self._stop_event is None:
-            self._stop_event = asyncio.Event()
-        return self._stop_event
+    def stop_requested(self) -> bool:
+        """用户已请求停止：宿主 5.10.0b2.dev2 起先标 cancelled 再取消本任务。
 
-    def on_stop_requested(self) -> None:
-        """用户停止任务时先置标记，运行器据此向上游发停止指令。"""
+        旧的 ``on_stop_requested`` 钩子已从 SDK 移除，停止信号只经过取消传播；
+        取消期间以及取消前已置位的标记都要算作停止。
+        """
 
-        self.stop_event.set()
+        return self.cancelled or self.task_info.info.status == "cancelled"
 
-    def build_worker(self, user, config):
+    def build_worker(self, user, config, *, device: DeviceHandle | None = None):
+        # 契约：L3 以 ``build_worker(user, config, *, device=None)`` 构造 L4。
         from .worker import M7AWorker
 
-        return M7AWorker(self, user, config)
+        return M7AWorker(self, user, config, device=device)
 
     async def check(self) -> str | ScriptSkip | None:
         """校验安装形态与上游环境；上游忙记良性跳过，环境未就绪记异常。"""
@@ -123,7 +123,7 @@ class M7AExpander(UserExpander[M7AConfig]):
                     proxy=Config.proxy,
                     download_dir=Path.cwd() / "data" / "m7a_update",
                     send_log=self._log,
-                    should_abort=self.stop_event.is_set,
+                    should_abort=self.stop_requested,
                 ),
                 timeout=AUTO_UPDATE_TIMEOUT,
             )

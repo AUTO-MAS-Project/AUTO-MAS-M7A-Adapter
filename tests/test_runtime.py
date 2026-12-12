@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -128,7 +130,6 @@ def _expander(monkeypatch, scripts, sid, root):
     expander.cancelled = False
     expander.error = None
     expander._access = __import__("contextlib").ExitStack()
-    expander._stop_event = None
     expander._root = None
     expander._auto_update_done = True
     return expander, script_info, task_info
@@ -161,6 +162,37 @@ class _FakeUserNode:
 
 def _user_node(user_entry) -> _FakeUserNode:
     return _FakeUserNode(user_entry)
+
+
+def test_expander_and_worker_match_host_device_contract():
+    """宿主 5.10.0b2.dev2 起显式传 ``device=``，签名漂移会让每次运行直接 TypeError。"""
+
+    for func in (M7AExpander.__init__, M7AExpander.build_worker, M7AWorker.__init__):
+        parameter = inspect.signature(func).parameters.get("device")
+        assert parameter is not None, f"{func.__qualname__} 缺少 device 参数"
+        assert parameter.kind is inspect.Parameter.KEYWORD_ONLY, (
+            f"{func.__qualname__} 的 device 必须为仅关键字参数"
+        )
+
+
+def test_expander_forwards_device_to_host_and_worker(monkeypatch):
+    """设备句柄由宿主传入，必须原样转交给 L4，不能吞掉或换默认值。"""
+
+    from auto_mas_core import UserExpander
+
+    seen: list = []
+
+    def fake_super_init(self, script, config, *, device=None):
+        seen.append(device)
+
+    def fake_worker(expander, user, config, *, device=None):
+        return device
+
+    monkeypatch.setattr(UserExpander, "__init__", fake_super_init)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.M7AWorker", fake_worker)
+    expander = M7AExpander("script", "config", device=None)
+    assert seen == [None]
+    assert expander.build_worker(object(), None, device=None) is None
 
 
 @pytest.mark.asyncio
@@ -417,15 +449,21 @@ async def test_prepare_requires_first_run_confirmation(
 
 
 @pytest.mark.asyncio
-async def test_expander_stop_request_sets_event(
+async def test_expander_stop_requested_follows_host_cancellation(
     isolated_app_paths, monkeypatch, tmp_path
 ):
+    """宿主 5.10.0b2.dev2 不再调用 on_stop_requested：只能看 cancelled 标记与任务状态。"""
+
     root = _install_root(tmp_path)
     scripts, sid, user_id = await _collections(monkeypatch, root)
     expander, script_info, task_info = _expander(monkeypatch, scripts, sid, root)
-    assert expander.stop_event.is_set() is False
-    expander.on_stop_requested()
-    assert expander.stop_event.is_set() is True
+    assert expander.stop_requested() is False
+    # 先把任务标成 cancelled 再取消，是宿主 5.10.0b2.dev2 的停止路径。
+    task_info.info.status = "cancelled"
+    assert expander.stop_requested() is True
+    task_info.info.status = "running"
+    expander.cancelled = True
+    assert expander.stop_requested() is True
 
 
 @pytest.mark.asyncio
@@ -485,7 +523,7 @@ async def test_stop_during_retry_backoff_is_recorded_cancelled(
         )
 
     async def stop_now(_seconds):
-        expander.on_stop_requested()
+        task_info.info.status = "cancelled"
         return True
 
     send_result = AsyncMock(return_value=None)
@@ -514,6 +552,7 @@ async def test_stop_before_first_attempt_does_not_send_result(
     expander, script_info, task_info = _expander(monkeypatch, scripts, sid, root)
     user_entry = scripts[sid].users[user_id]
     user_entry.Data.LastRunId = "run-previous"
+    await user_entry.commit()  # 激活态配置先暂存；落盘后才算「遗留的运行编号」
     node = _user_node(user_entry)
     worker = M7AWorker(expander, node, user_entry)
     worker.user_info = node
@@ -526,12 +565,727 @@ async def test_stop_before_first_attempt_does_not_send_result(
     send_result = AsyncMock(return_value=None)
     monkeypatch.setattr("m7a_adapter.tasks.worker.run_target", never_run)
     monkeypatch.setattr("m7a_adapter.tasks.worker.send_result", send_result)
-    expander.on_stop_requested()
+    # 宿主在取消前先把任务标成 cancelled。
+    task_info.info.status = "cancelled"
 
     await worker.main_logic()
     assert node.status == "已取消"
     assert user_entry.Data.LastRunId == "run-previous"
     send_result.assert_not_awaited()
+
+
+def _worker(monkeypatch, scripts, sid, root, user_id):
+    expander, script_info, task_info = _expander(monkeypatch, scripts, sid, root)
+    user_entry = scripts[sid].users[user_id]
+    node = _user_node(user_entry)
+    worker = M7AWorker(expander, node, user_entry)
+    worker.user_info = node
+    worker.script_info = script_info
+    worker.task_info = task_info
+    return worker, user_entry, node, task_info
+
+
+def _status(run_status=None, *, run_id="run-cancelled", extra=None):
+    """上游 --status 摘要的真实形状：只含 brief 字段，没有 parent_run_id。"""
+
+    record = {"run_id": run_id, "status": run_status}
+    if extra:
+        record.update(extra)
+    return UpstreamStatus(recent_runs=[record] if run_status else [])
+
+
+def _cancelled_run(*, run_id=""):
+    """替身 run_target：像真实路径那样先上报根运行编号，再被取消打断。"""
+
+    async def run(root_path, target, **kwargs):
+        if run_id:
+            kwargs["on_run_id"](run_id)
+        raise asyncio.CancelledError
+
+    return run
+
+
+@pytest.mark.asyncio
+async def test_host_cancellation_recovers_run_record_and_reraises(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """宿主停止走取消传播：从上游运行记录补齐结论后再原样上抛，交给宿主收尾。"""
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, user_entry, node, _ = _worker(monkeypatch, scripts, sid, root, user_id)
+
+    async def stopped_status(root_path):
+        return _status("stopped")
+
+    send_result = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        "m7a_adapter.tasks.worker.run_target", _cancelled_run(run_id="run-cancelled")
+    )
+    monkeypatch.setattr("m7a_adapter.tasks.worker.send_result", send_result)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.probe.status_fresh", stopped_status)
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker.main_logic()
+
+    assert node.status == "已取消"
+    assert user_entry.Data.LastStatus == "已取消"
+    # 已经开始过尝试：编号要写回、通知要发出，不能悄悄用上一次运行的数据。
+    assert user_entry.Data.LastRunId == "run-cancelled"
+    send_result.assert_awaited_once()
+    notified = send_result.await_args.kwargs["result"]
+    assert notified.stopped is True and notified.success is False
+
+
+@pytest.mark.asyncio
+async def test_cancellation_with_upstream_still_running_is_unconfirmed(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """运行记录仍是 running：必须报「未确认停止」，不能写「已取消」。"""
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, user_entry, node, _ = _worker(monkeypatch, scripts, sid, root, user_id)
+
+    async def running_status(root_path):
+        return _status("running")
+
+    send_result = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        "m7a_adapter.tasks.worker.run_target", _cancelled_run(run_id="run-cancelled")
+    )
+    monkeypatch.setattr("m7a_adapter.tasks.worker.send_result", send_result)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.probe.status_fresh", running_status)
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker.main_logic()
+
+    assert node.status == "异常"
+    assert user_entry.Data.LastStatus == "异常"
+    assert "仍在运行" in user_entry.Data.LastError
+    notified = send_result.await_args.kwargs["result"]
+    assert notified.stop_unconfirmed is True
+
+
+@pytest.mark.asyncio
+async def test_cancellation_of_rotation_uses_parent_not_latest_child(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """轮流运行中点停：摘要没有父字段、锁已释放，只能按停前拿到的父编号匹配。
+
+    真实摘要形如 ``recent_runs`` 的新在前列表：首号子记录是 ``success``，
+    父任务被停后是 ``stopped``；若按最近一条取就会把整轮记成完成。
+    """
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, user_entry, node, _ = _worker(monkeypatch, scripts, sid, root, user_id)
+
+    async def rotation_status(root_path):
+        # 父任务退出后锁释放，active_run 为空；摘要也不带 parent_run_id。
+        return UpstreamStatus(
+            recent_runs=[
+                {"run_id": "run-child-1", "status": "success"},
+                {"run_id": "run-parent", "status": "stopped"},
+            ]
+        )
+
+    send_result = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        "m7a_adapter.tasks.worker.run_target", _cancelled_run(run_id="run-parent")
+    )
+    monkeypatch.setattr("m7a_adapter.tasks.worker.send_result", send_result)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.probe.status_fresh", rotation_status)
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker.main_logic()
+
+    assert node.status == "已取消"
+    assert user_entry.Data.LastStatus == "已取消"
+    # 只能写父任务编号：子账号的 success 与编号都不属于本次整轮。
+    assert user_entry.Data.LastRunId == "run-parent"
+    notified = send_result.await_args.kwargs["result"]
+    assert notified.success is False and notified.stopped is True
+
+
+@pytest.mark.asyncio
+async def test_cancellation_without_launch_id_never_reads_lock_holder(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """拿不到本次启动编号：不发停、不读记录、不把当前持锁者的状态写成结论。"""
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, user_entry, node, _ = _worker(monkeypatch, scripts, sid, root, user_id)
+    user_entry.Data.LastRunId = "run-previous"
+    await user_entry.commit()
+
+    async def cancelled_run(root_path, target, **kwargs):
+        # 启动输出里没有编号（例如根本没拿到入口输出）。
+        raise asyncio.CancelledError
+
+    async def never_status(_root):
+        raise AssertionError("没有编号时不应查询/借用当前持锁者")
+
+    send_result = AsyncMock(return_value=None)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.run_target", cancelled_run)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.send_result", send_result)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.probe.status_fresh", never_status)
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker.main_logic()
+
+    assert node.status == "已取消"
+    assert user_entry.Data.LastStatus == "已取消"
+    assert user_entry.Data.LastRunId == "run-previous"
+    notified = send_result.await_args.kwargs["result"]
+    assert notified.success is False and notified.stopped is True
+
+
+@pytest.mark.asyncio
+async def test_cancellation_settles_with_captured_run_not_new_lock_holder(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """A 已停止、B 接锁后结算：只认停前拿到的 A 编号，不借 B 的成功记录。"""
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, user_entry, node, _ = _worker(monkeypatch, scripts, sid, root, user_id)
+
+    async def run_until_cancelled(root_path, target, **kwargs):
+        kwargs["on_run_id"]("run-A")  # 停止指令发给了 A
+        raise asyncio.CancelledError
+
+    async def status_after_handover(root_path):
+        # A 退出后 B 已接锁：锁持有者与最新记录都是 B。
+        return UpstreamStatus(
+            active_run={"run_id": "run-B"},
+            recent_runs=[
+                {"run_id": "run-B", "status": "success"},
+                {"run_id": "run-A", "status": "stopped"},
+            ],
+        )
+
+    send_result = AsyncMock(return_value=None)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.run_target", run_until_cancelled)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.send_result", send_result)
+    monkeypatch.setattr(
+        "m7a_adapter.tasks.worker.probe.status_fresh", status_after_handover
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker.main_logic()
+
+    assert node.status == "已取消"
+    assert user_entry.Data.LastStatus == "已取消"
+    # 结算用 A 的记录：编号是 A，通知不是 B 的成功。
+    assert user_entry.Data.LastRunId == "run-A"
+    notified = send_result.await_args.kwargs["result"]
+    assert notified.success is False and notified.stopped is True
+
+
+@pytest.mark.asyncio
+async def test_cancellation_never_borrows_unrelated_success_record(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """没拿到本次编号（锁已释放）：绝不按时间借用最近的成功记录。"""
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, user_entry, node, _ = _worker(monkeypatch, scripts, sid, root, user_id)
+
+    async def child_only(root_path):
+        # 真实摘要形状：无法区分这是轮流子账号还是别的运行。
+        return UpstreamStatus(
+            recent_runs=[{"run_id": "run-child-1", "status": "success"}]
+        )
+
+    send_result = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        "m7a_adapter.tasks.worker.run_target", _cancelled_run(run_id="")
+    )
+    monkeypatch.setattr("m7a_adapter.tasks.worker.send_result", send_result)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.probe.status_fresh", child_only)
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker.main_logic()
+
+    assert node.status == "已取消"
+    assert user_entry.Data.LastRunId == ""
+    notified = send_result.await_args.kwargs["result"]
+    assert notified.success is False and notified.stopped is True
+
+
+def test_record_for_run_matches_by_id_only():
+    """摘要没有父子字段：只能按编号精确匹配，不能按顺序挑。"""
+
+    records = [
+        {"run_id": "run-child", "status": "success"},
+        {"run_id": "run-parent", "status": "stopped"},
+    ]
+    assert M7AWorker._record_for_run(records, "run-parent")["status"] == "stopped"
+    assert M7AWorker._record_for_run(records, "run-missing") == {}
+    assert M7AWorker._record_for_run([None, "junk"], "run-parent") == {}
+
+
+@pytest.mark.asyncio
+async def test_cancellation_does_not_borrow_older_record(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """摘要里只有更早的运行：本次编号查不到记录时按停止收尾，不借用旧结论。"""
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, user_entry, node, _ = _worker(monkeypatch, scripts, sid, root, user_id)
+    user_entry.Data.LastRunId = "run-previous"
+    await user_entry.commit()  # 激活态配置先暂存；落盘后才算「上一次运行」
+
+    async def stale_status(root_path):
+        return _status("success", run_id="run-old")
+
+    send_result = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        "m7a_adapter.tasks.worker.run_target", _cancelled_run(run_id="run-current")
+    )
+    monkeypatch.setattr("m7a_adapter.tasks.worker.send_result", send_result)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.probe.status_fresh", stale_status)
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker.main_logic()
+
+    assert node.status == "已取消"
+    assert user_entry.Data.LastStatus == "已取消"
+    # 本次编号来自停止时的锁持有者；旧运行的 success 不得被借用。
+    assert user_entry.Data.LastRunId == "run-current"
+    notified = send_result.await_args.kwargs["result"]
+    assert notified.success is False and notified.stopped is True
+
+
+@pytest.mark.asyncio
+async def test_cancellation_probe_failure_falls_back_to_stopped(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """状态查询失败只能按用户停止收尾，不能把失败当成成功。"""
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, user_entry, node, _ = _worker(monkeypatch, scripts, sid, root, user_id)
+
+    async def broken_status(root_path):
+        raise OSError("probe failed")
+
+    send_result = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        "m7a_adapter.tasks.worker.run_target", _cancelled_run(run_id="run-current")
+    )
+    monkeypatch.setattr("m7a_adapter.tasks.worker.send_result", send_result)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.probe.status_fresh", broken_status)
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker.main_logic()
+
+    assert node.status == "已取消"
+    assert user_entry.Data.LastStatus == "已取消"
+    notified = send_result.await_args.kwargs["result"]
+    assert notified.success is False and notified.stopped is True
+
+
+@pytest.mark.asyncio
+async def test_cancellation_probe_timeout_falls_back_to_stopped(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """状态查询卡住：限时放弃，按用户停止收尾，不能拖住界面。"""
+
+    from m7a_adapter.tasks import worker as worker_module
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, user_entry, node, _ = _worker(monkeypatch, scripts, sid, root, user_id)
+
+    async def hanging_status(root_path):
+        await asyncio.sleep(60)
+
+    send_result = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        "m7a_adapter.tasks.worker.run_target", _cancelled_run(run_id="run-current")
+    )
+    monkeypatch.setattr("m7a_adapter.tasks.worker.send_result", send_result)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.probe.status_fresh", hanging_status)
+    monkeypatch.setattr(worker_module, "RECOVERY_PROBE_TIMEOUT_SECONDS", 0.05)
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker.main_logic()
+
+    assert node.status == "已取消"
+    notified = send_result.await_args.kwargs["result"]
+    assert notified.success is False and notified.stopped is True
+
+
+@pytest.mark.asyncio
+async def test_cancellation_tolerates_non_numeric_exit_code(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """上游摘要来自外部进程：坏的 exit_code 不能让停止结算崩掉。"""
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, user_entry, node, _ = _worker(monkeypatch, scripts, sid, root, user_id)
+
+    async def broken_exit_status(root_path):
+        return _status(
+            "failed", extra={"exit_code": "not-a-number", "reason": "账号失效"}
+        )
+
+    send_result = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        "m7a_adapter.tasks.worker.run_target", _cancelled_run(run_id="run-cancelled")
+    )
+    monkeypatch.setattr("m7a_adapter.tasks.worker.send_result", send_result)
+    monkeypatch.setattr(
+        "m7a_adapter.tasks.worker.probe.status_fresh", broken_exit_status
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker.main_logic()
+
+    # 取消前上游已报告失败：如实记异常，不能写成功或「已取消」。
+    assert node.status == "异常"
+    assert "账号失效" in user_entry.Data.LastError
+
+
+@pytest.mark.asyncio
+async def test_cancellation_recovers_upstream_success(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """取消落在任务已经成功之后：按成功收尾，不写「已取消」。"""
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, user_entry, node, _ = _worker(monkeypatch, scripts, sid, root, user_id)
+
+    async def finished_status(root_path):
+        return _status("success")
+
+    send_result = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        "m7a_adapter.tasks.worker.run_target", _cancelled_run(run_id="run-cancelled")
+    )
+    monkeypatch.setattr("m7a_adapter.tasks.worker.send_result", send_result)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.probe.status_fresh", finished_status)
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker.main_logic()
+
+    assert node.status == "完成"
+    assert user_entry.Data.LastStatus == "完成"
+    notified = send_result.await_args.kwargs["result"]
+    assert notified.success is True
+
+
+@pytest.mark.asyncio
+async def test_cancellation_reports_failure_reported_before_stop(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """停止前上游已判失败：结论是异常，不是「已取消」。"""
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, user_entry, node, _ = _worker(monkeypatch, scripts, sid, root, user_id)
+
+    async def failed_status(root_path):
+        return _status("failed", extra={"reason": "账号登录失效", "exit_code": 1})
+
+    send_result = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        "m7a_adapter.tasks.worker.run_target", _cancelled_run(run_id="run-cancelled")
+    )
+    monkeypatch.setattr("m7a_adapter.tasks.worker.send_result", send_result)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.probe.status_fresh", failed_status)
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker.main_logic()
+
+    assert node.status == "异常"
+    assert "账号登录失效" in user_entry.Data.LastError
+
+
+@pytest.mark.asyncio
+async def test_cancellation_interrupting_backoff_records_cancelled(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """退避等待被取消打断：上一次尝试的失败不升级成「异常」，停止就是「已取消」。"""
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, user_entry, node, _ = _worker(monkeypatch, scripts, sid, root, user_id)
+
+    async def failing_run(root_path, target, **kwargs):
+        return RunResult(
+            success=False, returncode=1, run_id="run-first", message="执行失败"
+        )
+
+    async def cancelled_sleep(_seconds):
+        raise asyncio.CancelledError
+
+    send_result = AsyncMock(return_value=None)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.run_target", failing_run)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.send_result", send_result)
+    worker._sleep_or_stop = cancelled_sleep
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker.main_logic()
+
+    assert node.status == "已取消"
+    assert user_entry.Data.LastStatus == "已取消"
+    # 界面仍指向唯一跑过的那次尝试。
+    assert user_entry.Data.LastRunId == "run-first"
+    notified = send_result.await_args.kwargs["result"]
+    assert notified.stopped is True and notified.success is False
+
+
+@pytest.mark.asyncio
+async def test_cancellation_on_retry_recovers_current_attempt(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """第一次失败后第二次尝试中被取消：按第二次的编号恢复，不能沿用第一次。"""
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, user_entry, node, _ = _worker(monkeypatch, scripts, sid, root, user_id)
+
+    calls = {"n": 0}
+
+    async def run_until_cancelled(root_path, target, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return RunResult(
+                success=False, returncode=1, run_id="run-first", message="执行失败"
+            )
+        kwargs["on_run_id"]("run-cancelled")
+        raise asyncio.CancelledError
+
+    async def stopped_status(root_path):
+        return _status("stopped")
+
+    async def no_wait(_seconds):
+        return False
+
+    send_result = AsyncMock(return_value=None)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.run_target", run_until_cancelled)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.send_result", send_result)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.probe.status_fresh", stopped_status)
+    worker._sleep_or_stop = no_wait
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker.main_logic()
+
+    assert calls["n"] == 2
+    assert node.status == "已取消"
+    # 界面必须指向第二次尝试的运行编号，而不是第一次。
+    assert user_entry.Data.LastRunId == "run-cancelled"
+
+
+@pytest.mark.asyncio
+async def test_cancellation_after_timed_out_attempt_uses_latest_id(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """前一次超时也发过停止指令：本次编号必须是后一次，不能用旧的那个。"""
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, user_entry, node, _ = _worker(monkeypatch, scripts, sid, root, user_id)
+
+    calls = {"n": 0}
+
+    async def run_until_cancelled(root_path, target, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # 超时：run_raw 的清理会发停止指令并上报当时的运行编号。
+            kwargs["on_run_id"]("run-timed-out")
+            return RunResult(
+                success=False,
+                returncode=-1,
+                run_id="run-timed-out",
+                timed_out=True,
+                message="运行超时",
+            )
+        kwargs["on_run_id"]("run-current")
+        raise asyncio.CancelledError
+
+    async def stopped_status(root_path):
+        return UpstreamStatus(
+            recent_runs=[
+                {"run_id": "run-current", "status": "stopped"},
+                {"run_id": "run-timed-out", "status": "failed"},
+            ]
+        )
+
+    async def no_wait(_seconds):
+        return False
+
+    send_result = AsyncMock(return_value=None)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.run_target", run_until_cancelled)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.send_result", send_result)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.probe.status_fresh", stopped_status)
+    worker._sleep_or_stop = no_wait
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker.main_logic()
+
+    assert calls["n"] == 2
+    assert user_entry.Data.LastRunId == "run-current"
+
+
+@pytest.mark.asyncio
+async def test_cancellation_without_record_keeps_previous_attempt_message(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """本次尝试没有上游记录：结论是用户停止，但保留上一次尝试的失败消息。"""
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, user_entry, node, _ = _worker(monkeypatch, scripts, sid, root, user_id)
+
+    calls = {"n": 0}
+
+    async def run_until_cancelled(root_path, target, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return RunResult(
+                success=False, returncode=1, run_id="run-first", message="网络超时"
+            )
+        kwargs["on_run_id"]("run-cancelled")
+        raise asyncio.CancelledError
+
+    async def empty_status(root_path):
+        return _status(None)
+
+    async def no_wait(_seconds):
+        return False
+
+    send_result = AsyncMock(return_value=None)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.run_target", run_until_cancelled)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.send_result", send_result)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.probe.status_fresh", empty_status)
+    worker._sleep_or_stop = no_wait
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker.main_logic()
+
+    assert node.status == "已取消"
+    # 本次编号来自停前观察；消息仍说明停止前发生过什么。
+    assert user_entry.Data.LastRunId == "run-cancelled"
+    notified = send_result.await_args.kwargs["result"]
+    assert notified.stopped is True
+    assert notified.message == "网络超时"
+
+
+def test_worker_keeps_its_own_cancelled_state():
+    """本层自己结算取消，宿主不得再把账号节点一律改写成「已取消」。"""
+
+    assert M7AWorker.mark_user_cancelled is False
+
+
+@pytest.mark.asyncio
+async def test_finish_clears_running_account_when_cancelled(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """取消落在主流程之外（检查/准备阶段）时，节点不能停在「运行」。"""
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, _, node, task_info = _worker(monkeypatch, scripts, sid, root, user_id)
+    node.status = "运行"
+    task_info.info.status = "cancelled"
+
+    await worker.finish()
+    assert node.status == "已取消"
+
+
+@pytest.mark.asyncio
+async def test_finish_leaves_completed_account_alone(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, _, node, _ = _worker(monkeypatch, scripts, sid, root, user_id)
+    node.status = "完成"
+
+    await worker.finish()
+    assert node.status == "完成"
+
+
+@pytest.mark.asyncio
+async def test_cancellation_after_successful_attempt_keeps_success(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """停止落在成功之后：已跑完的尝试按成功收尾，不能被取消改写成「已取消」。"""
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    expander, script_info, task_info = _expander(monkeypatch, scripts, sid, root)
+    user_entry = scripts[sid].users[user_id]
+    node = _user_node(user_entry)
+    worker = M7AWorker(expander, node, user_entry)
+    worker.user_info = node
+    worker.script_info = script_info
+    worker.task_info = task_info
+
+    async def ok_run(root_path, target, **kwargs):
+        return RunResult(success=True, returncode=0, run_id="run-ok", status="success")
+
+    calls = 0
+
+    async def flaky_flush(now=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise asyncio.CancelledError
+
+    send_result = AsyncMock(return_value=None)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.run_target", ok_run)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.send_result", send_result)
+    worker._flush_log = flaky_flush
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker.main_logic()
+
+    assert node.status == "完成"
+    assert user_entry.Data.LastStatus == "完成"
+    send_result.assert_awaited_once()
+    assert send_result.await_args.kwargs["result"].success is True
+
+
+@pytest.mark.asyncio
+async def test_sleep_or_stop_returns_true_when_host_cancelled(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """重试等待里停止：宿主只置状态并取消任务，等待必须及时返回而不是睡满。"""
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    expander, _, task_info = _expander(monkeypatch, scripts, sid, root)
+    user_entry = scripts[sid].users[user_id]
+    worker = M7AWorker(expander, _user_node(user_entry), user_entry)
+
+    task_info.info.status = "cancelled"
+    assert await worker._sleep_or_stop(30.0) is True
+
+
+@pytest.mark.asyncio
+async def test_sleep_or_stop_waits_full_delay_when_running(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """没有停止请求时必须睡满退避时间，不能提前进入下一次尝试。"""
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    expander, _, _ = _expander(monkeypatch, scripts, sid, root)
+    user_entry = scripts[sid].users[user_id]
+    worker = M7AWorker(expander, _user_node(user_entry), user_entry)
+
+    await worker._sleep_or_stop(0.01)
+    assert worker._stopped() is False
 
 
 @pytest.mark.asyncio

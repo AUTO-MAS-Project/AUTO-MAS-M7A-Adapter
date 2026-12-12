@@ -52,6 +52,8 @@ class UpstreamStatus:
     cloud_game_enable: bool = False
     gui_running: bool | None = None
     active_run: dict[str, Any] | None = None
+    #: 最近的运行记录（新的在前）；停止/取消后被中断的调用用它恢复结论。
+    recent_runs: list[dict[str, Any]] = field(default_factory=list)
     accounts: dict[str, Any] = field(default_factory=dict)
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -219,6 +221,7 @@ async def status_fresh(root: Path) -> UpstreamStatus:
         raise M7ACliError("三月七 --status 返回的不是 JSON 对象")
     accounts = payload.get("accounts")
     active = payload.get("active_run")
+    recent = payload.get("recent_runs")
     return UpstreamStatus(
         version=str(payload.get("version") or read_version(probe_root)),
         install_dir=str(payload.get("install_dir") or probe_root),
@@ -230,6 +233,7 @@ async def status_fresh(root: Path) -> UpstreamStatus:
         cloud_game_enable=bool(payload.get("cloud_game_enable", False)),
         gui_running=payload.get("gui_running"),
         active_run=active if isinstance(active, dict) else None,
+        recent_runs=[item for item in recent or [] if isinstance(item, dict)],
         accounts=accounts if isinstance(accounts, dict) else {},
         raw=payload,
     )

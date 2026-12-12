@@ -329,6 +329,335 @@ async def test_run_raw_cancellation_stops_child_and_propagates(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
+async def test_run_raw_cancel_during_stop_lookup_still_sends_command(
+    tmp_path: Path,
+) -> None:
+    """取消正好打断「查运行编号」时，停止命令仍必须真正发出。
+
+    真实路径里 ``request_stop`` 先查 ``--status`` 拿编号，再发 ``--control stop``；
+    取消耗时只能中断查编号这一步。若把「开始请求停止」误当成「命令已发出」，
+    取消清理会直接跳过停止命令，只把手头的进程杀掉，上游管理员进程继续驱动游戏。
+    """
+
+    script = await _short_lived_child(tmp_path, seconds=60)
+    lookup_started = asyncio.Event()
+    sent: list[str] = []
+
+    async def on_stop() -> None:
+        lookup_started.set()
+        await asyncio.sleep(0.4)  # 模拟查询 --status 的往返
+        sent.append("stop")
+
+    task = asyncio.create_task(
+        run_raw(
+            Path(sys.executable),
+            [str(script)],
+            cwd=tmp_path,
+            env=base_env(),
+            # 超时先触发停止请求（正在查编号）；随后宿主取消打断这次查询。
+            timeout=0.3,
+            on_stop_requested=on_stop,
+            stop_grace=1.0,
+            cancel_stop_budget=1.5,
+        )
+    )
+    await asyncio.wait_for(lookup_started.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # 第一次调用被取消，没来得及发；取消清理必须用原始回调重试并发出命令。
+    assert sent == ["stop"]
+
+
+@pytest.mark.asyncio
+async def test_run_raw_cancel_retries_when_stop_reports_not_sent(
+    tmp_path: Path,
+) -> None:
+    """回调返回 False 表示命令没发出（例如没查到运行编号）：取消时仍要重试。"""
+
+    script = await _short_lived_child(tmp_path, seconds=60)
+    calls: list[int] = []
+    first_call = asyncio.Event()
+
+    async def on_stop() -> bool:
+        calls.append(1)
+        if len(calls) == 1:
+            first_call.set()
+            # 模拟 request_stop 查不到 active_run：返回 False，命令未发出。
+            return False
+        return True
+
+    task = asyncio.create_task(
+        run_raw(
+            Path(sys.executable),
+            [str(script)],
+            cwd=tmp_path,
+            env=base_env(),
+            timeout=0.3,  # 超时触发第一次停止请求（返回 False）
+            on_stop_requested=on_stop,
+            stop_grace=1.0,
+            cancel_stop_budget=1.5,
+        )
+    )
+    await asyncio.wait_for(first_call.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # 第一次明确没发出；取消清理必须用原始回调再试一次。
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_run_raw_cancel_waits_for_graceful_exit_after_stop_ack(
+    tmp_path: Path,
+) -> None:
+    """停止回执只表示收到指令：进程须在宽限内自行退出，不能被立刻强杀。"""
+
+    script = tmp_path / "graceful_child.py"
+    stop_marker = tmp_path / "stop.marker"
+    exit_marker = tmp_path / "exit.marker"
+    script.write_text(
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "stop = Path(sys.argv[1]); done = Path(sys.argv[2])\n"
+        "while not stop.exists():\n"
+        "    time.sleep(0.05)\n"
+        "time.sleep(0.5)  # 模拟上游收到停止后还要收尾\n"
+        "done.write_text('ok', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    async def on_stop() -> None:
+        # 立刻回执（与上游 --control stop 拿到 ACK 即返回一致）。
+        stop_marker.write_text("stop", encoding="utf-8")
+
+    task = asyncio.create_task(
+        run_raw(
+            Path(sys.executable),
+            [str(script), str(stop_marker), str(exit_marker)],
+            cwd=tmp_path,
+            env=base_env(),
+            timeout=120,
+            on_stop_requested=on_stop,
+            cancel_stop_budget=8.0,
+        )
+    )
+    await asyncio.sleep(1.0)  # 子进程已启动并进入轮询
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # 宽限内自己退出并写完标记；说明没有被一到回执就终止进程树。
+    assert exit_marker.read_text(encoding="utf-8") == "ok"
+
+
+@pytest.mark.asyncio
+async def test_run_raw_cancel_while_stop_in_flight_is_not_resent(
+    tmp_path: Path,
+) -> None:
+    """A 已收到停止、回执未返时取消：共用同一个停止任务，不另发一次。
+
+    另发一次会重新查询锁持有者；A 若已退出、B 刚接锁，第二次就会停掉 B。
+    """
+
+    script = await _short_lived_child(tmp_path, seconds=60)
+    calls: list[int] = []
+    first_call = asyncio.Event()
+
+    async def on_stop() -> bool:
+        calls.append(1)
+        first_call.set()
+        await asyncio.sleep(0.6)  # 上游已受理，回执尚未返回
+        return True
+
+    task = asyncio.create_task(
+        run_raw(
+            Path(sys.executable),
+            [str(script)],
+            cwd=tmp_path,
+            env=base_env(),
+            timeout=0.3,  # 超时触发停止，停在等待回执
+            on_stop_requested=on_stop,
+            stop_grace=1.0,
+            cancel_stop_budget=3.0,
+        )
+    )
+    await asyncio.wait_for(first_call.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert calls == [1]
+
+
+@pytest.mark.asyncio
+async def test_request_stop_without_launch_id_sends_nothing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """没拿到本次启动编号时不发停止指令，也不拿当前持锁者兜底。"""
+
+    from m7a_adapter.cli import runner
+
+    root = tmp_path / "m7a"
+    root.mkdir()
+    (root / "m7a.exe").write_text("placeholder", encoding="utf-8")
+
+    async def no_stop(_executable, _args, **_kwargs):
+        raise AssertionError("不应发出停止指令")
+
+    monkeypatch.setattr(runner, "run_raw", no_stop)
+    assert await runner.request_stop(root, "") is False
+
+
+@pytest.mark.asyncio
+async def test_request_stop_targets_given_run_only(tmp_path: Path, monkeypatch) -> None:
+    """停止只发给传入的编号；重试同一编号，不重查持锁者。"""
+
+    from m7a_adapter.cli import runner
+
+    root = tmp_path / "m7a"
+    root.mkdir()
+    (root / "m7a.exe").write_text("placeholder", encoding="utf-8")
+    sent: list[list[str]] = []
+
+    async def fake_run_raw(_executable, args, **_kwargs):
+        sent.append(list(args))
+        return _raw(rc=1)  # 回执失败，需要补发
+
+    monkeypatch.setattr(runner, "run_raw", fake_run_raw)
+    assert await runner.request_stop(root, "20261212-101010-abcd") is False
+    assert await runner.request_stop(root, "20261212-101010-abcd") is False
+    assert sent == [
+        ["--control", "20261212-101010-abcd", "stop"],
+        ["--control", "20261212-101010-abcd", "stop"],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_run_target_captures_launch_id_and_stops_it(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """停止目标取自本次启动打印的编号，而不是查询到的当前持锁者。"""
+
+    from m7a_adapter.cli import runner
+
+    root = tmp_path / "m7a"
+    root.mkdir()
+    (root / "m7a.exe").write_text("placeholder", encoding="utf-8")
+    stopped: list[str] = []
+
+    async def fake_request_stop(_root, run_id):
+        stopped.append(run_id)
+        return True
+
+    async def fake_run_raw(_executable, _args, **kwargs):
+        # 上游入口先打印编号（A），再触发一次停止请求。
+        await kwargs["on_line"](
+            "[m7a] 运行任务需要管理员权限，请在 UAC 弹窗中选择「是」。"
+            "运行编号 20261212-101010-abcd"
+        )
+        await kwargs["on_stop_requested"]()
+        return _raw(rc=0)
+
+    async def still_running(_root, run_id):
+        return False
+
+    monkeypatch.setattr(runner, "request_stop", fake_request_stop)
+    monkeypatch.setattr(runner, "run_raw", fake_run_raw)
+    monkeypatch.setattr(runner, "_run_still_running", still_running)
+    seen: list[str] = []
+    await run_target(
+        root,
+        RunTarget(kind="Task", task="routine"),
+        timeout_seconds=60,
+        on_run_id=seen.append,
+    )
+    assert seen == ["20261212-101010-abcd"]
+    assert stopped == ["20261212-101010-abcd"]
+
+
+@pytest.mark.asyncio
+async def test_run_target_never_stops_another_runs_lock_holder(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A 已释放锁、B 刚接锁、MAS 尚未收到 A 结果时取消：不向 B 发停。
+
+    这是真实时序：上游写下 A 的结果后会先释放锁，再输出结果并退出；另一个
+    独立启动的 B 可能在这窗口里接锁。停止必须针对本次启动的 A。
+    """
+
+    from m7a_adapter.cli import runner
+
+    root = tmp_path / "m7a"
+    root.mkdir()
+    (root / "m7a.exe").write_text("placeholder", encoding="utf-8")
+    stopped: list[str] = []
+
+    async def fake_request_stop(_root, run_id):
+        stopped.append(run_id)
+        return True
+
+    async def fake_run_raw(_executable, _args, **kwargs):
+        # A 打印本次运行编号。
+        await kwargs["on_line"](
+            "[m7a] 运行任务需要管理员权限，请在 UAC 弹窗中选择「是」。"
+            "运行编号 20261212-101010-aaaa"
+        )
+        # 此刻 B 已经接锁：查询到的持锁者是 B。
+        # 入口还没返回 A 的结果，宿主就要停止。
+        await kwargs["on_stop_requested"]()
+        return _raw("", rc=0, stop_requested=True)
+
+    async def still_running(_root, run_id):
+        return run_id == "20261212-101010-aaaa"
+
+    monkeypatch.setattr(runner, "request_stop", fake_request_stop)
+    monkeypatch.setattr(runner, "run_raw", fake_run_raw)
+    monkeypatch.setattr(runner, "_run_still_running", still_running)
+
+    result = await run_target(
+        root,
+        RunTarget(kind="Task", task="routine"),
+        timeout_seconds=60,
+        stop_event=asyncio.Event(),
+    )
+
+    # 只停 A（本次启动），从不停 B（当时持锁者）。
+    assert stopped == ["20261212-101010-aaaa"]
+    assert result.stopped is False
+    assert result.stop_unconfirmed is True
+
+
+@pytest.mark.asyncio
+async def test_run_target_forwards_same_grace_to_cancel_cleanup(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """宿主取消的宽限必须与普通停止一致，否则收尾会提前杀进程树。"""
+
+    from m7a_adapter.cli import runner
+
+    root = tmp_path / "m7a"
+    root.mkdir()
+    (root / "m7a.exe").write_text("placeholder", encoding="utf-8")
+    captured: dict = {}
+
+    async def fake_run_raw(executable, args, **kwargs):
+        captured.update(kwargs)
+        return _raw(json.dumps(_record(status="success")), rc=0)
+
+    async def not_running(_root, _run_id):
+        return False
+
+    monkeypatch.setattr(runner, "_run_still_running", not_running)
+    monkeypatch.setattr(runner, "run_raw", fake_run_raw)
+    result = await run_target(
+        root, RunTarget(kind="Task", task="routine"), timeout_seconds=60
+    )
+
+    assert result.success is True
+    assert captured["stop_grace"] == runner.STOP_GRACE_SECONDS
+    assert captured["cancel_stop_budget"] == runner.STOP_GRACE_SECONDS
+
+
+@pytest.mark.asyncio
 async def test_run_target_stop_reports_cancelled_after_verified_exit(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -344,10 +673,10 @@ async def test_run_target_stop_reports_cancelled_after_verified_exit(
             stop_requested=True,
         )
 
-    async def not_running(_root):
-        return ""
+    async def not_running(_root, _run_id):
+        return False
 
-    monkeypatch.setattr("m7a_adapter.cli.runner._upstream_run_id", not_running)
+    monkeypatch.setattr("m7a_adapter.cli.runner._run_still_running", not_running)
     monkeypatch.setattr("m7a_adapter.cli.runner.run_raw", fake_run_raw)
     result = await run_target(
         root,
@@ -371,13 +700,17 @@ async def test_stop_requested_but_upstream_still_running_is_not_success(
     (root / "m7a.exe").write_text("placeholder", encoding="utf-8")
 
     async def fake_run_raw(executable, args, **kwargs):
+        await kwargs["on_line"](
+            "[m7a] 运行任务需要管理员权限，请在 UAC 弹窗中选择「是」。"
+            "运行编号 20261210-120000-abcd"
+        )
         return _raw("", rc=0, stop_requested=True, timed_out=True)
 
-    async def still_running(_root):
-        return "20261210-120000-abcd"
+    async def still_running(_root, run_id):
+        return run_id == "20261210-120000-abcd"
 
     monkeypatch.setattr("m7a_adapter.cli.runner.run_raw", fake_run_raw)
-    monkeypatch.setattr("m7a_adapter.cli.runner._upstream_run_id", still_running)
+    monkeypatch.setattr("m7a_adapter.cli.runner._run_still_running", still_running)
     result = await run_target(
         root,
         RunTarget(kind="Task", task="main"),

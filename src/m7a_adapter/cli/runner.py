@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,11 +31,14 @@ logger = get_logger("三月七运行")
 
 STOP_GRACE_SECONDS = 60.0
 CONTROL_TIMEOUT_SECONDS = 30.0
-STOP_LOOKUP_ATTEMPTS = 4
-STOP_LOOKUP_DELAY_SECONDS = 1.5
 TAIL_LINES = 60
 
 _SUCCESS_STATUS = {"success"}
+
+# 上游入口启动时打印 ``[m7a] ... 运行编号 <id>``（提权与免 UAC 两条分支都打印）。
+# 这是把「本次 m7a.exe 启动的运行」与当前锁持有者区分开的唯一可靠来源：
+# 查询 ``active_run`` 拿到的是当时的持锁者，可能是另一个独立启动的运行。
+_LAUNCH_RUN_ID_RE = re.compile(r"^\[m7a\].*运行编号\s*(\d{8}-\d{6}-[0-9a-f]{4})")
 
 
 @dataclass(frozen=True)
@@ -118,34 +122,38 @@ def _tail(lines: list[str]) -> list[str]:
     return [line for line in lines if line.strip()][-TAIL_LINES:]
 
 
-async def _upstream_run_id(root: Path) -> str:
-    """上游当前正在运行的编号；查询失败按「没在跑」处理（不阻塞结论）。"""
+async def _run_still_running(root: Path, run_id: str) -> bool:
+    """``run_id`` 对应的工作是否仍在运行；查询失败按「无法确认」处理。
 
+    只认该编号：``active_run`` 可能已经属于另一个刚接锁的运行，不能拿它判断。
+    """
+
+    if not run_id:
+        return False
     try:
         snapshot = await probe.status_fresh(root)
     except Exception as error:  # noqa: BLE001 - 查询失败时不做额外判断
         logger.warning(f"读取三月七当前运行失败：{error}")
-        return ""
-    active = snapshot.active_run or {}
-    return str(active.get("run_id") or "")
+        return False
+    active = str((snapshot.active_run or {}).get("run_id") or "")
+    if active == run_id:
+        return True
+    for record in snapshot.recent_runs:
+        if str(record.get("run_id") or "") == run_id:
+            return str(record.get("status") or "") == "running"
+    return False
 
 
-async def request_stop(root: Path) -> bool:
-    """向上游发送停止指令；返回是否已发出。
+async def request_stop(root: Path, run_id: str) -> bool:
+    """向 ``run_id`` 发送停止指令；返回是否已发出。
 
-    提权运行的任务会先启动管理员进程再进入 active 状态，刚启动就收到停止时
-    可能还没有运行编号，因此短暂重试几次。
+    ``run_id`` 必须是本次 ``m7a.exe`` 启动时打印的运行编号，不能是当前锁持有者：
+    另一个独立启动的运行可能刚接锁，停它等于停错任务。没有编号就不发指令，
+    由调用方在宽限期结束后自行回收进程。
     """
 
-    run_id = ""
-    for attempt in range(STOP_LOOKUP_ATTEMPTS):
-        run_id = await _upstream_run_id(root)
-        if run_id:
-            break
-        if attempt + 1 < STOP_LOOKUP_ATTEMPTS:
-            await asyncio.sleep(STOP_LOOKUP_DELAY_SECONDS)
     if not run_id:
-        logger.warning("三月七没有报告正在运行的任务，无法发送停止指令")
+        logger.warning("尚未确认本次运行的编号，不向当前持锁者发送停止指令")
         return False
     result = await run_raw(
         agent_cli(root),
@@ -250,8 +258,17 @@ async def run_target(
     timeout_seconds: float,
     on_line: Callable[[str], Awaitable[None] | None] | None = None,
     stop_event: asyncio.Event | None = None,
+    on_run_id: Callable[[str], None] | None = None,
 ) -> RunResult:
-    """运行一次目标；调用方负责安装目录校验与总时限。"""
+    """运行一次目标；调用方负责安装目录校验与总时限。
+
+    ``stop_event`` 仅保留给测试与兼容调用；生产路径的停止走宿主取消，
+    由 ``run_raw`` 的取消清理请上游收尾并回收进程树。
+
+    ``on_run_id`` 收到本次 ``m7a.exe`` 启动时打印的运行编号。停止和取消后的
+    结算都只认它：``active_run`` 是当时的锁持有者，可能是另一个独立启动的
+    运行，不能拿来当本次运行的身份证。
+    """
 
     root = Path(root)
     target.validate()
@@ -264,22 +281,52 @@ async def run_target(
     args = target.cli_args()
     logger.info(f"三月七启动：{executable.name} {' '.join(args)}")
 
+    # 本次运行的编号，只来自启动输出。停止、补发与结算都只认它。
+    launched: dict[str, str] = {}
+
+    def sniff_launch_id(line: str) -> None:
+        if launched.get("run_id"):
+            return
+        match = _LAUNCH_RUN_ID_RE.match(line.strip())
+        if match is None:
+            return
+        launched["run_id"] = match.group(1)
+        if on_run_id is not None:
+            on_run_id(launched["run_id"])
+
+    async def relay(line: str) -> None:
+        sniff_launch_id(line)
+        if on_line is None:
+            return
+        outcome = on_line(line)
+        if asyncio.iscoroutine(outcome):
+            await outcome
+
     raw = await run_raw(
         executable,
         args,
         cwd=root,
         env=base_env(),
         timeout=timeout_seconds,
-        on_line=on_line,
+        on_line=relay,
         stop_event=stop_event,
         # 停止与超时都先请上游自己收尾：杀入口进程停不掉它拉起的管理员进程。
-        on_stop_requested=lambda: request_stop(root),
+        # 只停本次启动的运行；还没拿到编号时宁可不停，也不停当前持锁者。
+        on_stop_requested=lambda: request_stop(root, launched.get("run_id", "")),
         stop_grace=STOP_GRACE_SECONDS,
+        # 用户停止走宿主取消，不会经过 stop_event 分支；取消清理的宽限必须
+        # 与普通停止一致，不能退回到 25 秒默认值就杀进程。
+        cancel_stop_budget=STOP_GRACE_SECONDS,
     )
     record = _last_record(raw.stdout)
     result = _judge(raw, record, stop_requested=raw.stop_requested)
     if raw.stop_requested or raw.timed_out:
-        still_running = await _upstream_run_id(root)
+        # 只确认本次运行的编号是否仍在跑；锁可能已经换人。
+        still_running = (
+            launched.get("run_id", "")
+            if await _run_still_running(root, launched.get("run_id", ""))
+            else ""
+        )
         if still_running:
             # 本地入口已退出，但上游任务仍在跑：如实报告，不谎称已停止/已结束。
             result.success = False
