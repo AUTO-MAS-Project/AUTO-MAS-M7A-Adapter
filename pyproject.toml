@@ -15,7 +15,9 @@ keywords = [
   "auto-mas-plugin",
   "auto-mas-id:m7a_adapter",
 ]
-dependencies = ["auto-mas-core>=5.10.0b1,<6"]
+# 设备句柄显式传参（expander/worker 的 device=）与配置框架迁移同在 5.10.0b2.dev2，
+# 更早的 5.10.0b1 宿主会在构造执行器时直接 TypeError。
+dependencies = ["auto-mas-core>=5.10.0b2.dev2,<6"]
 
 [project.urls]
 Changelog = "https://github.com/AUTO-MAS-Project/AUTO-MAS-M7A-Adapter/blob/main/CHANGELOG.md"
