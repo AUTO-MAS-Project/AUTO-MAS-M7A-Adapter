@@ -121,7 +121,7 @@ async def test_status_parses_recent_runs_and_filters_non_dict(
 ):
     """停止后的结论依赖 recent_runs；非对象条目必须被过滤而不是带进运行器。"""
 
-    async def fake(root, args):
+    async def fake(root, args, **_kwargs):
         return _status_payload(
             recent_runs=[{"run_id": "r-1", "status": "stopped"}, "junk", None]
         )
@@ -129,6 +129,18 @@ async def test_status_parses_recent_runs_and_filters_non_dict(
     monkeypatch.setattr(probe, "_run_json", fake)
     snapshot = await probe.status_fresh(tmp_path)
     assert snapshot.recent_runs == [{"run_id": "r-1", "status": "stopped"}]
+
+
+@pytest.mark.asyncio
+async def test_status_ignores_non_list_recent_runs(tmp_path: Path, monkeypatch):
+    """上游返回数字等非法容器时不能抛 TypeError，按「没有记录」处理。"""
+
+    async def fake(root, args, **_kwargs):
+        return _status_payload(recent_runs=42)
+
+    monkeypatch.setattr(probe, "_run_json", fake)
+    snapshot = await probe.status_fresh(tmp_path)
+    assert snapshot.recent_runs == []
 
 
 @pytest.mark.asyncio

@@ -24,7 +24,12 @@ from m7a_adapter.cli.errors import (
     M7ACliError,
     exit_reason,
 )
-from m7a_adapter.cli.process import RawProcessResult, base_env, run_raw
+from m7a_adapter.cli.process import (
+    COMMAND_CLEANUP_SECONDS,
+    RawProcessResult,
+    base_env,
+    run_raw,
+)
 from m7a_adapter.installation.paths import agent_cli
 
 logger = get_logger("三月七运行")
@@ -178,7 +183,8 @@ async def _resolve_own_run_id(root: Path, identity: Mapping[str, object]) -> str
     for attempt in range(STOP_LOOKUP_ATTEMPTS):
         try:
             snapshot = await probe.status_fresh(root)
-        except Exception as error:  # noqa: BLE001 - 查询失败按无法确认处理
+        except Exception as error:  # noqa: BLE001 - 查询失败按本次未认出处理
+            # 不缓存失败：锁可能还没写盘，下一次派发重查才会撞上。
             logger.warning(f"读取三月七当前运行失败：{error}")
             return ""
         active = snapshot.active_run or {}
@@ -208,6 +214,9 @@ async def request_stop(root: Path, run_id: str) -> bool:
         cwd=root,
         env=base_env(),
         timeout=CONTROL_TIMEOUT_SECONDS,
+        # 派发可能被宽限期取消：不给它默认的 25 秒清理预算，否则停止会
+        # 越过自己的截止时间。
+        cancel_stop_budget=COMMAND_CLEANUP_SECONDS,
     )
     if result.returncode != EXIT_OK:
         # 调用方在宽限期内重试，逐次记录原因；上游写盘前后都会走到这里。
@@ -366,23 +375,21 @@ async def run_target(
         if asyncio.iscoroutine(outcome):
             await outcome
 
-    #: 本次尝试的身份核对结果：查不到就缓存「无法确认」，停止派发在宽限期内
-    #: 重试时不再反复重查 --status（启动输出稍后打印出编号时仍优先用编号）。
-    unresolved = {"logged": False, "cached": False}
+    #: 本次尝试的身份核对日志只记一次；失败**不缓存成结论**：上游的运行锁要比
+    #: 运行记录晚写盘，首次查不到时锁可能随后才出现，停止派发的下一轮重试必须
+    #: 重新核对，否则一次「太早」的失败会让停止永远送不到。
+    unresolved_logged = {"value": False}
 
     async def stop_this_run() -> bool:
         run_id = launched.get("run_id", "")
         if not run_id:
-            if unresolved["cached"]:
-                return False
             # 已提权直启：上游不会打印编号，用本次进程身份核对锁持有者。
             run_id = await _resolve_own_run_id(root, identity)
             # 查询期间启动输出可能已经打印出编号：那就用它，别再看锁持有者。
             run_id = run_id or launched.get("run_id", "")
             if not run_id:
-                unresolved["cached"] = True
-                if not unresolved["logged"]:
-                    unresolved["logged"] = True
+                if not unresolved_logged["value"]:
+                    unresolved_logged["value"] = True
                     logger.warning("未能确认本次运行的编号，不向当前持锁者发送停止指令")
                 return False
             record_run_id(run_id)

@@ -260,15 +260,15 @@ class M7AWorker(AutoProxyWorker):
         只按用户停止收尾，绝不借用当前持锁者的结果。
         """
 
-        if not known_run_id:
-            # 无法确认身份：不发停、也不借任何记录和编号。
-            return RunResult(
-                success=False, returncode=-1, stopped=True, message="用户停止"
-            )
         root = Path(self.expander.script_config.Info.Path)
+        if not known_run_id:
+            # 无法确认本次运行的编号：不借用任何记录，但至少要看看是否还有
+            # 任务在跑——有的话不能报「已取消」，那会掩盖仍在操作的进程。
+            return await self._settle_unidentified(root)
         try:
             # 取消清理已经把子进程送回上游，这里再等 --status 必须有上限：
-            # 否则用户点「停止」后界面会被一次卡住的查询拖住。
+            # 否则用户点「停止」后界面会被一次卡住的查询拖住。超时会取消内部
+            # run_raw，其取消清理预算已收紧到几秒，实际拖尾有限。
             snapshot = await asyncio.wait_for(
                 probe.status_fresh(root), timeout=RECOVERY_PROBE_TIMEOUT_SECONDS
             )
@@ -343,6 +343,38 @@ class M7AWorker(AutoProxyWorker):
             message="用户停止",
             record=dict(record),
         )
+
+    async def _settle_unidentified(self, root: Path) -> RunResult:
+        """认不出本次运行编号时的结论：只看「是否还有任务在跑」，不借用记录。
+
+        存在 ``active_run`` 时无法确认那是不是我们那一轮，报「已取消」会掩盖
+        仍在操作游戏的进程；查询失败只能按用户停止处理。锁持有者可能是另一
+        轮独立运行（B）：认不出归属时只报「无法确认本轮是否已停止」，不把
+        B 的编号拼进结论，也不指挥用户去停 B；确认归属（拿到本次编号）后
+        才按本次编号给具体的停止建议。
+        """
+
+        try:
+            snapshot = await asyncio.wait_for(
+                probe.status_fresh(root), timeout=RECOVERY_PROBE_TIMEOUT_SECONDS
+            )
+        except (M7ACliError, OSError, TimeoutError) as error:
+            logger.warning(f"三月七停止后读取运行状态失败：{error}")
+            return RunResult(
+                success=False, returncode=-1, stopped=True, message="用户停止"
+            )
+        active_id = str((snapshot.active_run or {}).get("run_id") or "")
+        if active_id:
+            # 归属无法确认：只报本轮状态不可确认。编号不填进结果（不能借来
+            # 覆盖账号页的 LastRunId），消息里也不出现，避免指挥用户停另一轮。
+            return RunResult(
+                success=False,
+                returncode=-1,
+                status="running",
+                stop_unconfirmed=True,
+                message="无法确认本轮是否已停止",
+            )
+        return RunResult(success=False, returncode=-1, stopped=True, message="用户停止")
 
     @staticmethod
     def _record_for_run(
@@ -478,6 +510,25 @@ class M7AWorker(AutoProxyWorker):
         self._window.append(message)
         self._last_flush = time.monotonic()
         await self._write_window()
+
+    async def final_task(self) -> None:
+        """宿主不再替本层结算取消：兜底把停在「等待/运行」的账号记为「已取消」。
+
+        ``ModeWorker.final_task`` 只在 ``_entered`` 之后调用 ``finish()``；用户在
+        首次 ``set_state("运行")`` 之前点停止时两者都不会执行，而
+        ``mark_user_cancelled = False`` 又关掉了宿主的兜底改写，节点会一直停在
+        「等待」。这里在主流程未进入的取消路径上补齐。
+        """
+
+        await super().final_task()
+        if (
+            not self._entered
+            and self._stopped()
+            and self.user_info.status in ("等待", "运行")
+        ):
+            # 只有派发到本执行器的账号才会走到这里，停在初始状态说明主流程
+            # 没来得及开始；取消后按用户停止结算。
+            await self.user_info.set_state(status="已取消")
 
     async def finish(self) -> None:
         """宿主不再替本层结算取消：兜底把停在「运行」的账号记为「已取消」。"""

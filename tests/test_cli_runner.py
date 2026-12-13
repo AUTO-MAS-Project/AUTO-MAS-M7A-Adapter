@@ -760,14 +760,13 @@ async def test_run_target_admin_direct_never_stops_foreign_lock(
 
 
 @pytest.mark.asyncio
-async def test_run_target_admin_direct_caches_unresolved_identity(
+async def test_run_target_admin_direct_retries_until_own_lock_appears(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """直启取号失败：缓存「本次尝试无法确认身份」，重试不再重查 --status。
+    """直启取号失败不能缓存成永久结论：锁稍后出现时下一轮必须认出来。
 
-    停止派发会在宽限期内按间隔重试；本次尝试确认不了运行身份时反复重查
-    --status 没有意义：缓存失败后直接返回 False。启动输出稍后打印出编号
-    时仍优先用编号发停止。
+    上游先写运行记录、后取运行锁，冷启动时存在「进程已起、锁还没有」的窗口。
+    第一次认号失败后，停止派发重试必须重新查询，否则停止永远送不到。
     """
 
     from m7a_adapter.cli import runner
@@ -791,15 +790,82 @@ async def test_run_target_admin_direct_caches_unresolved_identity(
 
     async def fake_status(_root):
         probes.append(1)
+        if len(probes) < 2:
+            return UpstreamStatus(active_run={})  # 锁还没写盘
+        # 锁出现，且持有者正是本次子进程。
+        return UpstreamStatus(
+            active_run={
+                "run_id": "20261212-101010-bbbb",
+                "pid": 4242,
+                "pid_create_time": 111.0,
+            }
+        )
+
+    async def fake_run_raw(_executable, _args, **kwargs):
+        kwargs["on_process_started"](4242)
+        # 第一次：锁还没写盘，认号失败。
+        assert await kwargs["on_stop_requested"]() is False
+        # 重试：必须重新查询，锁出现后认出本次运行并发停止。
+        assert await kwargs["on_stop_requested"]() is True
+        assert len(probes) >= 2
+        return _raw("", rc=0, stop_requested=True)
+
+    async def still_running(_root, _run_id):
+        return False
+
+    monkeypatch.setitem(sys.modules, "psutil", type("P", (), {"Process": FakeProcess}))
+    monkeypatch.setattr(runner, "request_stop", fake_request_stop)
+    monkeypatch.setattr(runner, "run_raw", fake_run_raw)
+    monkeypatch.setattr(runner, "STOP_LOOKUP_ATTEMPTS", 1)
+    monkeypatch.setattr(runner, "STOP_LOOKUP_DELAY_SECONDS", 0)
+    monkeypatch.setattr(
+        runner,
+        "probe",
+        type(
+            "P",
+            (),
+            {
+                "status_fresh": staticmethod(fake_status),
+                "invalidate": staticmethod(lambda *_a: None),
+            },
+        ),
+    )
+    monkeypatch.setattr(runner, "_run_still_running", still_running)
+
+    await run_target(root, RunTarget(kind="Task", task="routine"), timeout_seconds=60)
+    assert stopped == ["20261212-101010-bbbb"]
+
+
+@pytest.mark.asyncio
+async def test_run_target_admin_direct_prefers_launch_id_over_identity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """直启认号失败后，启动输出稍后打印出编号时仍优先用编号发停止。"""
+
+    from m7a_adapter.cli import runner
+
+    root = tmp_path / "m7a"
+    root.mkdir()
+    (root / "m7a.exe").write_text("placeholder", encoding="utf-8")
+    stopped: list[str] = []
+
+    async def fake_request_stop(_root, run_id):
+        stopped.append(run_id)
+        return True
+
+    class FakeProcess:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+
+        def create_time(self) -> float:
+            return 111.0
+
+    async def fake_status(_root):
         return UpstreamStatus(active_run={})  # 锁迟迟没写盘
 
     async def fake_run_raw(_executable, _args, **kwargs):
         kwargs["on_process_started"](4242)
-        # 第一次：锁还没写盘，取号失败并缓存「无法确认」。
         assert await kwargs["on_stop_requested"]() is False
-        # 重试：不再重查 --status，直接返回 False。
-        assert await kwargs["on_stop_requested"]() is False
-        assert len(probes) == 1
         # 启动输出稍后打印出编号：仍优先用编号发停止。
         await kwargs["on_line"](
             "[m7a] 运行任务需要管理员权限，请在 UAC 弹窗中选择「是」。"
@@ -815,6 +881,7 @@ async def test_run_target_admin_direct_caches_unresolved_identity(
     monkeypatch.setattr(runner, "request_stop", fake_request_stop)
     monkeypatch.setattr(runner, "run_raw", fake_run_raw)
     monkeypatch.setattr(runner, "STOP_LOOKUP_ATTEMPTS", 1)
+    monkeypatch.setattr(runner, "STOP_LOOKUP_DELAY_SECONDS", 0)
     monkeypatch.setattr(
         runner,
         "probe",
@@ -831,6 +898,144 @@ async def test_run_target_admin_direct_caches_unresolved_identity(
 
     await run_target(root, RunTarget(kind="Task", task="routine"), timeout_seconds=60)
     assert stopped == ["20261212-101010-abcd"]
+
+
+@pytest.mark.asyncio
+async def test_dispatch_stop_checks_deadline_before_each_command() -> None:
+    """停止派发必须先判截止时间：卡住的命令不能吃进整个宽限后还再起一条。"""
+
+    from m7a_adapter.cli.process import _dispatch_stop
+
+    class FakeProcess:
+        returncode = None
+
+    calls = {"n": 0}
+
+    async def slow_stop() -> bool:
+        calls["n"] += 1
+        # 单次命令本身就超过剩余的宽限。
+        await asyncio.sleep(0.2)
+        return False
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    sent = await _dispatch_stop(
+        slow_stop, process=FakeProcess(), deadline=started + 0.05
+    )
+
+    assert sent is False
+    assert calls["n"] == 1, "已过截止时间后不得再发起新命令"
+
+
+@pytest.mark.asyncio
+async def test_dispatch_stop_scales_retry_window_on_short_budget() -> None:
+    """短宽限下尾部按比例缩放：1 秒宽限仍应重试多次，而不是被固定 8 秒尾部吃掉。"""
+
+    from m7a_adapter.cli.process import _dispatch_stop
+
+    class FakeProcess:
+        returncode = None
+
+    calls = {"n": 0}
+
+    async def flaky_stop() -> bool:
+        calls["n"] += 1
+        return calls["n"] >= 3
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    sent = await _dispatch_stop(
+        flaky_stop, process=FakeProcess(), deadline=started + 1.0
+    )
+
+    assert sent is True
+    assert calls["n"] == 3
+    assert loop.time() - started < 1.0
+
+
+@pytest.mark.asyncio
+async def test_dispatch_stop_does_not_run_when_budget_is_zero() -> None:
+    """预算已耗尽时不派发：由调用方直接进入进程回收。"""
+
+    from m7a_adapter.cli.process import _dispatch_stop
+
+    class FakeProcess:
+        returncode = None
+
+    async def never_called() -> bool:
+        raise AssertionError("预算为 0 时不应再派发停止指令")
+
+    loop = asyncio.get_running_loop()
+    sent = await _dispatch_stop(
+        never_called, process=FakeProcess(), deadline=loop.time()
+    )
+
+    assert sent is False
+
+
+@pytest.mark.asyncio
+async def test_run_raw_stop_dispatch_timeout_is_cancelled_and_drained(
+    tmp_path: Path,
+) -> None:
+    """停止派发卡住时，run_raw 必须在宽限期到点取消它并等它收尾后继续超时收尾。"""
+
+    script = await _short_lived_child(tmp_path, seconds=60)
+    cleaned = asyncio.Event()
+
+    async def hanging_stop() -> bool:
+        try:
+            await asyncio.sleep(3600)
+            return True
+        except asyncio.CancelledError:
+            # 模拟命令自身的取消清理：必须做完才允许返回。
+            await asyncio.sleep(0.05)
+            cleaned.set()
+            raise
+
+    started = asyncio.get_running_loop().time()
+    result = await run_raw(
+        Path(sys.executable),
+        [str(script)],
+        cwd=tmp_path,
+        env=base_env(),
+        timeout=0.3,
+        on_stop_requested=hanging_stop,
+        stop_grace=0.5,
+        cancel_stop_budget=1.0,
+    )
+
+    assert result.timed_out is True
+    assert result.stop_requested is True
+    assert cleaned.is_set(), "卡住的停止派发必须被取消并收尾"
+    # 总时长有界：超时 + 宽限 + 收尾，不会等满那条 3600 秒的命令。
+    assert asyncio.get_running_loop().time() - started < 10
+
+
+@pytest.mark.asyncio
+async def test_await_stop_drains_cancelled_dispatch() -> None:
+    """限时等待到期后必须等被取消的派发收尾，不能留游离任务。"""
+
+    from m7a_adapter.cli.process import _await_stop
+
+    cleaned = asyncio.Event()
+
+    async def stuck() -> bool:
+        try:
+            await asyncio.sleep(3600)
+            return False
+        except asyncio.CancelledError:
+            # 模拟内部取消清理：必须在返回前做完。
+            await asyncio.sleep(0.05)
+            cleaned.set()
+            raise
+
+    loop = asyncio.get_running_loop()
+    task = asyncio.ensure_future(stuck())
+    result = await _await_stop(task, loop.time() + 0.05)
+
+    assert result is None
+    assert task.done()
+    assert cleaned.is_set(), "被取消的派发必须收尾完毕才返回"
 
 
 @pytest.mark.asyncio
@@ -1068,6 +1273,50 @@ async def test_run_raw_stop_retry_gives_up_when_child_exits(
         await task
     assert time.monotonic() - started < 5.0
     assert len(calls) >= 2
+
+
+@pytest.mark.asyncio
+async def test_run_raw_cancel_after_auto_timeout_reuses_first_deadline(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """自动超时已派发停止、随后收到宿主取消：不得从取消时刻再补一整段宽限。
+
+    自动超时先建立首次停止的绝对截止时间并耗掉一部分宽限；用户此时点停只
+    取消外层等待、保留同一个派发任务。取消清理必须复用首次的绝对截止时间，
+    否则从当前时间重算会再加满 ``cancel_stop_budget``，入口进程被多留很久。
+    """
+
+    script = tmp_path / "long.py"
+    script.write_text("import time\ntime.sleep(120)\n", encoding="utf-8")
+    monkeypatch.setattr("m7a_adapter.cli.process._STOP_RETRY_SECONDS", 0.02)
+    dispatches: list[int] = []
+
+    async def on_stop() -> bool:
+        dispatches.append(1)
+        return False  # 始终未被受理：派发重试到首次截止时间
+
+    task = asyncio.create_task(
+        run_raw(
+            Path(sys.executable),
+            [str(script)],
+            cwd=tmp_path,
+            env=base_env(),
+            timeout=0.2,  # 很快自动超时并派发首次停止
+            on_stop_requested=on_stop,
+            stop_grace=1.5,  # 首次截止 ≈ 启动 + 0.2 + 1.5 秒
+            cancel_stop_budget=30.0,  # 若清理重算，会再等满 30 秒
+        )
+    )
+    # 宽限中途取消：首次停止已派发约 0.6 秒，绝对截止只剩约 1 秒。
+    await asyncio.sleep(0.8)
+    started = time.monotonic()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # 回收到达在首次绝对截止附近，而不是取消时刻 + 30 秒。
+    elapsed = time.monotonic() - started
+    assert elapsed < 2.5, f"取消清理重算了宽限：{elapsed:.1f} 秒"
+    assert len(dispatches) >= 2
 
 
 @pytest.mark.asyncio

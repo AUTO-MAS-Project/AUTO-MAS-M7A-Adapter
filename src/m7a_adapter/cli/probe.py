@@ -143,15 +143,19 @@ async def _cached(key: tuple[str, str], loader):
         return value
 
 
-async def _run_json(root: Path, args: list[str]) -> Any:
-    from m7a_adapter.cli.process import base_env, run_raw
+async def _run_json(
+    root: Path, args: list[str], *, timeout: float = PROBE_TIMEOUT_SECONDS
+) -> Any:
+    from m7a_adapter.cli.process import COMMAND_CLEANUP_SECONDS, base_env, run_raw
 
     result = await run_raw(
         agent_cli(root),
         args,
         cwd=root,
         env=base_env(),
-        timeout=PROBE_TIMEOUT_SECONDS,
+        timeout=max(0.1, timeout),
+        # 停止派发会限时取消卡住的查询：默认 25 秒清理会让它越过自己的预算。
+        cancel_stop_budget=COMMAND_CLEANUP_SECONDS,
     )
     if result.timed_out:
         raise M7ACliError(f"三月七查询超时：{' '.join(args)}")
@@ -233,7 +237,11 @@ async def status_fresh(root: Path) -> UpstreamStatus:
         cloud_game_enable=bool(payload.get("cloud_game_enable", False)),
         gui_running=payload.get("gui_running"),
         active_run=active if isinstance(active, dict) else None,
-        recent_runs=[item for item in recent or [] if isinstance(item, dict)],
+        recent_runs=(
+            [item for item in recent if isinstance(item, dict)]
+            if isinstance(recent, list)
+            else []
+        ),
         accounts=accounts if isinstance(accounts, dict) else {},
         raw=payload,
     )

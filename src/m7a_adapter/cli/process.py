@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from auto_mas_core.host.utils import decode_bytes, get_logger
 
@@ -32,6 +33,13 @@ _DRAIN_GRACE_SECONDS = 5.0
 # 才写盘。编号刚出现时 ``--control stop`` 会被直接拒绝，只补一次也可能仍太早，
 # 因此在宽限期内按固定间隔重试。
 _STOP_RETRY_SECONDS = 1.5
+#: 停止派发在预算尾部留出的时间：不再发起新指令，交给上游自行退出。
+#: 被限时取消的 ``--status`` / ``--control`` 收尾有上限（调用方传入的
+#: ``cancel_stop_budget`` + 排空宽限），留够这段时间就不会拖过总预算。
+_STOP_RETRY_TAIL_SECONDS = 8.0
+#: 被限时取消的短命令（--control / --status）留给自身收尾的时间。停止派发会在
+#: 宽限末尾取消卡住的命令，这个预算决定取消后最多再拖多久。
+COMMAND_CLEANUP_SECONDS = 3.0
 
 
 @dataclass
@@ -130,11 +138,32 @@ async def _dispatch_stop(
     后才写盘。编号刚打印时就点停，``--control stop`` 会因「找不到运行记录」被
     直接拒绝；只补一次也可能仍太早。这里沿用调用方已锁定的同一个编号重试，
     直到记录出现并受理、入口进程退出，或宽限期用完。
+
+    每轮**先判截止时间再发命令**：``stop_action`` 内部可能卡在 ``--status``
+    或 ``--control`` 上 30–60 秒，先 await 后判会让最后一次派发整个越过预算。
+    尾部按预算缩放（``min(8 秒, 25%)``）不再发起新指令，留给上游自行退出；
+    只要预算为正，第一轮一定会派发。预算已为 0 时直接返回、不派发。
+
+    总时长上界是 ``deadline`` 再加一次在途命令的取消收尾：若某次命令从
+    ``retry_until`` 附近卡到 ``deadline``，尾部留给上游的时间会被这次收尾
+    吃掉，``_cancel_cleanup`` 随后按剩余预算（可能已 ≤0）立即终止进程树。
     """
 
     loop = asyncio.get_running_loop()
+    budget = max(0.0, deadline - loop.time())
+    # 尾部保留随预算缩放：短宽限不该把重试整个吃掉，长宽限才留够上游退出时间。
+    tail = min(_STOP_RETRY_TAIL_SECONDS, budget * 0.25)
+    retry_until = max(loop.time(), deadline - tail)
     announced = False
     while True:
+        now = loop.time()
+        if now >= deadline:
+            logger.warning("三月七停止指令在宽限期内始终未被受理")
+            return False
+        if now >= retry_until and announced:
+            # 尾部只等上游自行退出，不再发起新指令（首轮一定落在尾部之前）。
+            logger.warning("三月七停止指令未被受理，尾部保留期内不再重试")
+            return False
         try:
             sent = await stop_action()
         except asyncio.CancelledError:
@@ -146,36 +175,38 @@ async def _dispatch_stop(
                 logger.warning(f"三月七停止指令失败，将在宽限期内重试：{error}")
         if sent is not False:
             return True
-        now = loop.time()
         if process.returncode is not None:
             logger.warning("三月七入口进程已退出，停止指令未能送达")
-            return False
-        if now >= deadline:
-            logger.warning("三月七停止指令在宽限期内始终未被受理")
             return False
         if not announced:
             announced = True
             logger.warning("三月七停止指令暂未被受理，将在宽限期内沿用同一运行编号重试")
-        await asyncio.sleep(min(_STOP_RETRY_SECONDS, deadline - now))
+        # 用掉剩余窗口的一半左右：短预算也能多试几次，长预算仍按固定间隔。
+        now = loop.time()
+        window = max(0.0, retry_until - now)
+        await asyncio.sleep(max(0.05, min(_STOP_RETRY_SECONDS, window / 2)))
 
 
-async def _await_stop(task: asyncio.Future[bool], deadline: float) -> None:
-    """限时等待停止任务；取尽异常，避免未检索告警。"""
+async def _await_stop(task: asyncio.Future, deadline: float) -> Any:
+    """限时等待停止任务；到期或取消后必须等它收尾，避免留下游离任务。"""
 
+    result: Any = None
     remaining = max(0.0, deadline - asyncio.get_running_loop().time())
     try:
-        await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+        result = await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
     except TimeoutError:
-        logger.warning("取消时等待三月七停止指令超时，改为等待进程自行退出")
-        if not task.done():
-            task.cancel()
+        logger.warning("等待三月七停止指令超时，改为等待进程自行退出")
     except asyncio.CancelledError:
         pass
     except Exception as error:  # noqa: BLE001 - 停止失败同样要等进程退出再终止
         logger.warning(f"三月七停止指令失败：{error}")
     finally:
-        if task.done() and not task.cancelled():
-            task.exception()
+        if not task.done():
+            task.cancel()
+        # 取尽在途命令的结果：``--status`` / ``--control`` 的内部取消清理
+        # 有自己的预算，必须等它做完再让调用方继续。
+        await asyncio.gather(task, return_exceptions=True)
+    return result
 
 
 async def _cancel_cleanup(
@@ -184,6 +215,7 @@ async def _cancel_cleanup(
     process: asyncio.subprocess.Process,
     *,
     stop_budget: float,
+    stop_deadline: float | None = None,
 ) -> None:
     """取消时的收尾：请上游停止，再用同一期限等进程自己退出，超时才终止。
 
@@ -191,6 +223,10 @@ async def _cancel_cleanup(
     免得第一次停止已让 A 退出、B 刚接锁时把停止指令发给 B。取消早于任何停止
     请求（``stop_task`` 为空）时，用 ``stop_action`` 在剩余宽限内发起一次派发；
     ``stop_action`` 在本次尝试内锁定编号，重试也只会发给同一个运行。
+    已经发起过停止派发（如自动超时路径）时必须复用它的绝对截止时间
+    ``stop_deadline``：自动超时可能已耗掉宽限的一部分，从当前时间重算会再
+    加一整段宽限，入口进程会被多留很久才回收。只有此前未发起过停止才按
+    ``stop_budget`` 新建期限。
     上游 ``--control stop`` 的回执只表示「收到指令」：它最多再等自己的
     ``STOP_GRACE_SECONDS`` 看任务是否结束，任务仍在跑也会返回成功。因此不能
     一回执就杀进程树，必须把剩余宽限留给任务收尾；直接由 MAS 启动的任务如果
@@ -198,7 +234,11 @@ async def _cancel_cleanup(
     """
 
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + stop_budget
+    if stop_task is not None and stop_deadline is not None:
+        # 首次停止已派发：宽限从首次派发时算起，取消只消费它的剩余部分。
+        deadline = stop_deadline
+    else:
+        deadline = loop.time() + stop_budget
     if stop_task is None and stop_action is not None:
         stop_task = asyncio.ensure_future(
             _dispatch_stop(stop_action, process=process, deadline=deadline)
@@ -283,21 +323,36 @@ async def run_raw(
     #: 本次尝试唯一的停止派发任务。取消清理直接共用它，不另起一次查询：第一次
     #: 停止可能已让 A 退出，此时重新查锁持有者会查到刚接锁的 B 并发错指令。
     stop_task: asyncio.Task[bool] | None = None
+    #: 首次停止派发的绝对截止时间，与 ``stop_task`` 同时建立。自动超时已派发
+    #: 停止、随后宿主才取消时，取消清理必须复用它：从当前时间重算会再给一整段
+    #: 宽限，入口进程会被多留很久才回收。
+    first_stop_deadline: float | None = None
     grace_used = False
 
     async def request_stop_once(stop_deadline: float) -> None:
-        nonlocal stop_requested, stop_task
+        nonlocal stop_requested, stop_task, first_stop_deadline
         if stop_requested:
             return
         stop_requested = True
         if on_stop_requested is None:
             return
-        # 独立成任务并 shield：宿主取消只打断等待，真正的停止指令继续发完。
+        first_stop_deadline = stop_deadline
+        # 独立成任务并限时等待：宿主取消只打断等待，真正的停止指令继续发完；
+        # 到 ``stop_deadline`` 仍没发完就取消在途命令并等它收尾，与取消路径
+        # 使用同一条限时逻辑，不会因为某次 ``--control`` 卡住而越过宽限。
         stop_task = asyncio.ensure_future(
             _dispatch_stop(on_stop_requested, process=process, deadline=stop_deadline)
         )
         try:
-            await asyncio.shield(stop_task)
+            await asyncio.wait_for(
+                asyncio.shield(stop_task),
+                timeout=max(0.0, stop_deadline - asyncio.get_running_loop().time()),
+            )
+        except TimeoutError:
+            logger.warning("三月七停止指令在宽限期内未发完，取消在途命令")
+            if not stop_task.done():
+                stop_task.cancel()
+            await asyncio.gather(stop_task, return_exceptions=True)
         except asyncio.CancelledError:
             # 命令还在发；取消清理会等待同一个任务，不会重查编号。
             raise
@@ -347,11 +402,16 @@ async def run_raw(
         # 不在这里收尾的话，m7a.exe 与它拉起的管理员进程会继续操控游戏。
         # 已发起的停止任务原样交给清理共用；只有从未发起过（取消早于超时/
         # 停止请求）才由清理发起一次。``on_stop_requested`` 在本次尝试内锁定
-        # 编号，补发只会再发给同一个运行。
+        # 编号，补发只会再发给同一个运行。已派发过停止时复用首次的绝对截止
+        # 时间，自动超时耗掉的宽限不会被重新补齐。
         stop_action = on_stop_requested
         cancel_cleanup = asyncio.ensure_future(
             _cancel_cleanup(
-                stop_task, stop_action, process, stop_budget=cancel_stop_budget
+                stop_task,
+                stop_action,
+                process,
+                stop_budget=cancel_stop_budget,
+                stop_deadline=first_stop_deadline,
             )
         )
         # 收尾期间再次被取消也要等它走完，不能把孤儿进程留给宿主。

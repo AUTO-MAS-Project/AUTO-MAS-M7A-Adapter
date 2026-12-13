@@ -709,10 +709,10 @@ async def test_cancellation_of_rotation_uses_parent_not_latest_child(
 
 
 @pytest.mark.asyncio
-async def test_cancellation_without_launch_id_never_reads_lock_holder(
+async def test_cancellation_without_launch_id_never_borrows_lock_holder(
     isolated_app_paths, monkeypatch, tmp_path
 ):
-    """拿不到本次启动编号：不发停、不读记录、不把当前持锁者的状态写成结论。"""
+    """拿不到本次启动编号：不借持锁者的记录与编号，无运行时才记「已取消」。"""
 
     root = _install_root(tmp_path)
     scripts, sid, user_id = await _collections(monkeypatch, root)
@@ -724,22 +724,61 @@ async def test_cancellation_without_launch_id_never_reads_lock_holder(
         # 启动输出里没有编号（例如根本没拿到入口输出）。
         raise asyncio.CancelledError
 
-    async def never_status(_root):
-        raise AssertionError("没有编号时不应查询/借用当前持锁者")
+    async def no_active_run(_root):
+        return UpstreamStatus()
 
     send_result = AsyncMock(return_value=None)
     monkeypatch.setattr("m7a_adapter.tasks.worker.run_target", cancelled_run)
     monkeypatch.setattr("m7a_adapter.tasks.worker.send_result", send_result)
-    monkeypatch.setattr("m7a_adapter.tasks.worker.probe.status_fresh", never_status)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.probe.status_fresh", no_active_run)
 
     with pytest.raises(asyncio.CancelledError):
         await worker.main_logic()
 
     assert node.status == "已取消"
     assert user_entry.Data.LastStatus == "已取消"
+    # 不借用持锁者的编号：保留上一次运行编号。
     assert user_entry.Data.LastRunId == "run-previous"
     notified = send_result.await_args.kwargs["result"]
     assert notified.success is False and notified.stopped is True
+
+
+@pytest.mark.asyncio
+async def test_cancellation_without_launch_id_and_foreign_run_is_unconfirmed(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """拿不到编号、锁是外部 B：只报「无法确认本轮是否已停止」，不指挥用户停 B。"""
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, user_entry, node, _ = _worker(monkeypatch, scripts, sid, root, user_id)
+
+    async def cancelled_run(root_path, target, **kwargs):
+        raise asyncio.CancelledError
+
+    async def foreign_active(_root):
+        # 独立运行 B 正持锁：本轮编号还没认到，--status 只能读到 B。
+        return UpstreamStatus(active_run={"run_id": "run-B"})
+
+    send_result = AsyncMock(return_value=None)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.run_target", cancelled_run)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.send_result", send_result)
+    monkeypatch.setattr("m7a_adapter.tasks.worker.probe.status_fresh", foreign_active)
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker.main_logic()
+
+    assert node.status == "异常"
+    assert user_entry.Data.LastStatus == "异常"
+    notified = send_result.await_args.kwargs["result"]
+    assert notified.stop_unconfirmed is True
+    # 认不出归属：通知里出现「无法确认本轮是否已停止」，但不含 B 的编号，
+    # 也不指挥用户去停 B——那不是本轮的运行。
+    assert "无法确认本轮是否已停止" in notified.message
+    assert "run-B" not in notified.message
+    assert "请打开三月七确认并停止该任务" not in notified.message
+    assert notified.run_id == ""
+    assert user_entry.Data.LastRunId == ""
 
 
 @pytest.mark.asyncio
@@ -1280,6 +1319,41 @@ async def test_finish_clears_running_account_when_cancelled(
 
     await worker.finish()
     assert node.status == "已取消"
+
+
+@pytest.mark.asyncio
+async def test_final_task_clears_waiting_account_when_cancelled_before_entering(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """首次 set_state("运行") 之前点停止：finish() 不可达，final_task 必须兜底。"""
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, _, node, task_info = _worker(monkeypatch, scripts, sid, root, user_id)
+    worker._entered = False
+    node.status = "等待"
+    task_info.info.status = "cancelled"
+
+    await worker.final_task()
+
+    assert node.status == "已取消"
+
+
+@pytest.mark.asyncio
+async def test_final_task_leaves_waiting_account_alone_without_stop(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """没有停止请求时，final_task 不能改动未被派发的账号状态。"""
+
+    root = _install_root(tmp_path)
+    scripts, sid, user_id = await _collections(monkeypatch, root)
+    worker, _, node, _ = _worker(monkeypatch, scripts, sid, root, user_id)
+    worker._entered = False
+    node.status = "等待"
+
+    await worker.final_task()
+
+    assert node.status == "等待"
 
 
 @pytest.mark.asyncio
