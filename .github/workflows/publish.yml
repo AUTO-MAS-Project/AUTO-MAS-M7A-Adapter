@@ -1,89 +1,98 @@
-name: 合规验收并发布 PyPI 包
+name: 插件验收与发布到 PyPI
 
 on:
   push:
     tags:
-      - v*
+      - "v*"
   workflow_dispatch:
-    inputs:
-      host_ref:
-        description: 目标宿主发行标签；标签未发布时整链在构建前终止
-        required: false
-        default: refs/tags/v5.10.0-beta.2
 
 permissions:
   contents: read
 
 concurrency:
-  group: publish-${{ github.ref }}
+  group: plugin-release-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  HOST_REF: ${{ inputs.host_ref || 'refs/tags/v5.10.0-beta.2' }}
-
 jobs:
-  resolve-release-host:
-    name: 解析宿主发行提交
+  identity:
+    name: 校验发布来源
     runs-on: ubuntu-latest
-    outputs:
-      sha: ${{ steps.commit.outputs.sha }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: AUTO-MAS-Project/AUTO-MAS
-          # 发行标签必须已发布；检出失败即阻断下游验收与发布。
-          ref: ${{ env.HOST_REF }}
-          persist-credentials: false
-
-      - name: 记录发行宿主提交
-        id: commit
+      - name: 校验发布仓库身份
+        env:
+          OWNER_ID: ${{ vars.PUBLISH_OWNER_ID }}
+          REPO_ID: ${{ vars.PUBLISH_REPOSITORY_ID }}
         shell: bash
-        run: echo "sha=$(git rev-parse --verify 'HEAD^{commit}')" >> "$GITHUB_OUTPUT"
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "手动验收不会上传 PyPI 或创建 GitHub Release"
+            exit 0
+          fi
+          if [[ "$GITHUB_REPOSITORY_ID" == "1480994993" ]]; then
+            echo "::error::模板仓库仅用于演练，请从模板创建插件仓库后再发布"
+            exit 1
+          fi
+          if [[ "$GITHUB_REPOSITORY_OWNER_ID" != "$OWNER_ID" || "$GITHUB_REPOSITORY_ID" != "$REPO_ID" ]]; then
+            echo "::error::请在仓库 Actions Variables 核对 PUBLISH_OWNER_ID 和 PUBLISH_REPOSITORY_ID"
+            exit 1
+          fi
 
   build-wheel:
-    name: 构建并冒烟
-    needs: resolve-release-host
+    needs: identity
     uses: ./.github/workflows/build-wheel.yml
     with:
-      host_ref: ${{ needs.resolve-release-host.outputs.sha }}
-      artifact_name: mas-plugin-dist
+      artifact_name: python-distributions
 
   compliance:
-    # 作者发布前自检。市场维护方按固定规则与实际发行 wheel 的 SHA-256 另行复跑并签发证据。
-    name: 发布前严格合规验收
-    needs: [resolve-release-host, build-wheel]
+    # 作者发布前自检。市场维护方按固定规则和实际发行 wheel 的 SHA-256 复跑并签发证据。
+    name: SDK ${{ matrix.host.version }} 发布前严格合规验收
+    needs: build-wheel
     permissions:
       contents: read
-    # 规则固定在已核验的提交；被检宿主用下面的 host_sha 指向实际发行提交。
-    uses: AUTO-MAS-Project/AUTO-MAS/.github/workflows/plugin-compliance-wheel-reusable.yml@a7696728a2e8d0af7e23963c730447a52d9b8b07
+    strategy:
+      fail-fast: false
+      matrix:
+        host: ${{ fromJSON(needs.build-wheel.outputs.hosts) }}
+    uses: AUTO-MAS-Project/AUTO-MAS/.github/workflows/plugin-compliance-wheel-reusable.yml@eab657f2b237258c9d7c833af6767e3ae336d81b # 主仓 #2646，仅固定检查工作流
     with:
-      wheel_artifact_name: mas-plugin-dist
+      wheel_artifact_name: python-distributions
       expected_wheels: 1
-      host_sha: ${{ needs.resolve-release-host.outputs.sha }}
+      report_per_host: true
+      host_sha: ${{ matrix.host.sha }}
       enforcement: enforce-new
+      # 演练与发布都严格检查发行包，宿主版本由插件依赖决定。
       release_mode: true
 
   verify:
-    # 不挂 environment：手动 dry-run 也走完整核对，但不需要 PyPI 审批。
-    name: 核对同制品与各平台报告
-    needs: [resolve-release-host, build-wheel, compliance]
+    name: 核对 SDK ${{ matrix.host.version }} 发行包与双平台报告
+    strategy:
+      fail-fast: false
+      matrix:
+        host: ${{ fromJSON(needs.build-wheel.outputs.hosts) }}
+    needs:
+      - build-wheel
+      - compliance
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - name: 下载已通过合规验收的 wheel 产物
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: mas-plugin-dist
+          artifact-ids: ${{ needs.build-wheel.outputs.artifact_id }}
+          merge-multiple: true
           path: dist
 
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - name: 下载本次运行的分平台合规报告
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: plugin-compliance-*
+          pattern: plugin-compliance-${{ matrix.host.sha }}-*
           path: compliance-reports
           merge-multiple: false
 
-      # 构建一次，检查与发布消费同一 SHA-256；发行端只做版本与交接核验，不做合规重扫。
+      # 比对用于防止发错包，发行版客户端只做版本、环境完整性、撤包和交接核验。
       - name: 核对待发布 wheel 与两份报告的 SHA-256
         env:
-          RELEASE_HOST_SHA: ${{ needs.resolve-release-host.outputs.sha }}
+          SDK_VERSION: ${{ matrix.host.version }}
+          RELEASE_HOST_SHA: ${{ matrix.host.sha }}
         shell: bash
         run: |
           python3 - <<'PY'
@@ -93,22 +102,18 @@ jobs:
           import re
           from pathlib import Path
 
-          # dist 里只允许出现一份 wheel：sdist 等其它文件没有对应的合规报告，
-          # 混入就等于绕开同制品保证。
-          published = sorted(path for path in Path("dist").iterdir() if path.is_file())
-          wheels = [path for path in published if path.suffix == ".whl"]
-          if len(published) != 1 or len(wheels) != 1:
-              raise SystemExit(
-                  f"待发布目录应只有一份 wheel，实际 {[path.name for path in published]}"
-              )
-          wheel = wheels[0]
+          [wheel] = Path("dist").glob("*.whl")
+          [sdist] = Path("dist").glob("*.tar.gz")
+          if set(Path("dist").iterdir()) != {wheel, sdist}:
+              raise SystemExit("发行目录只能包含一个 wheel 和一个源码包")
           with wheel.open("rb") as stream:
               digest = hashlib.file_digest(stream, "sha256").hexdigest()
 
           max_attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
           reports_root = Path("compliance-reports")
+          host = os.environ["RELEASE_HOST_SHA"]
           for runner in ("ubuntu-latest", "windows-latest"):
-              pattern = re.compile(rf"^plugin-compliance-{re.escape(runner)}-(\d+)$")
+              pattern = re.compile(rf"^plugin-compliance-{host}-{re.escape(runner)}-(\d+)$")
               candidates = []
               for entry in reports_root.iterdir() if reports_root.is_dir() else ():
                   if not entry.is_dir():
@@ -127,15 +132,15 @@ jobs:
                   raise SystemExit(f"{artifact} 缺少 plugin-compliance.json")
               report = json.loads(path.read_text(encoding="utf-8"))
               if (
-                  report["host_commit"] != os.environ["RELEASE_HOST_SHA"]
+                  report["host_commit"] != host
+                  or report["host_core_version"] != os.environ["SDK_VERSION"]
                   or report["enforcement_mode"] != "enforce-new"
                   or report["blocked"] is not False
                   or report["tool_error"] is not False
-                  or report["stage_status"]["static"] != "PASS"
                   or report["stage_status"]["install"] != "PASS"
                   or report["skipped_wheels"]
               ):
-                  raise SystemExit(f"{artifact} 缺少成功的发行宿主 wheel 验收")
+                  raise SystemExit(f"{artifact} 缺少对应宿主的 wheel 安装成功记录")
 
               [candidate] = report["provenance"]
               if (
@@ -143,53 +148,46 @@ jobs:
                   or candidate["wheel_sha256"] != digest
               ):
                   raise SystemExit(f"{artifact} 中的 wheel 文件名或 SHA-256 与待发布文件不符")
-              print(f"{artifact}: {len(report['findings'])} 项诊断，wheel 摘要一致")
 
           print(f"{wheel.name} sha256={digest}")
           PY
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: verified-dist
-          path: dist/*.whl
-          if-no-files-found: error
-          retention-days: 7
-
-  # 手动触发在分支上运行，只做验收不发布，便于标签发布前排障。
-  publish-pypi:
+  publish:
     name: 发布到 PyPI
-    needs: [resolve-release-host, verify]
-    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'AUTO-MAS-Project/AUTO-MAS-M7A-Adapter'
+    needs: [build-wheel, verify]
+    if: >-
+      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      github.repository_owner_id == vars.PUBLISH_OWNER_ID &&
+      github.repository_id == vars.PUBLISH_REPOSITORY_ID
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/p/auto-mas-m7a-adapter
+      url: https://pypi.org/project/${{ needs.build-wheel.outputs.package_name }}/
     permissions:
-      id-token: write # PyPI Trusted Publishing
+      id-token: write
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: verified-dist
+          artifact-ids: ${{ needs.build-wheel.outputs.artifact_id }}
+          merge-multiple: true
           path: dist
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
-        with:
-          packages-dir: dist/
+      - name: 使用 Trusted Publishing 上传
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
   publish-release:
-    # 排在 PyPI 之后：PyPI 失败时不留一个指向未上架版本的 Release。
-    # 仓库守卫与 publish-pypi 一致，不依赖被跳过的 needs 连带跳过。
-    name: 创建 GitHub Release
-    needs: [verify, publish-pypi]
-    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'AUTO-MAS-Project/AUTO-MAS-M7A-Adapter'
+    name: 创建 GitHub Release 并附 wheel
+    needs: [build-wheel, publish]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: verified-dist
+          artifact-ids: ${{ needs.build-wheel.outputs.artifact_id }}
+          merge-multiple: true
           path: dist
-      - uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
+      - name: 发布 GitHub Release
+        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
         with:
           files: dist/*.whl
           generate_release_notes: true

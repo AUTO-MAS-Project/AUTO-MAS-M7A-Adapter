@@ -1,13 +1,16 @@
-name: 构建并冒烟插件 wheel
+name: 构建并验证插件发行包
 
-# 一次构建，供 PR 合规检查、发版验收与最终发布共用同一份制品（#2468 C3-02）。
 on:
   workflow_call:
+    outputs:
+      hosts:
+        description: 本次验收共用的 SDK 版本与宿主提交
+        value: ${{ jobs.build.outputs.hosts }}
+      artifact_id:
+        value: ${{ jobs.build.outputs.artifact_id }}
+      package_name:
+        value: ${{ jobs.build.outputs.package_name }}
     inputs:
-      host_ref:
-        description: 用于安装后冒烟的 AUTO-MAS 源码提交或发行标签
-        required: true
-        type: string
       artifact_name:
         required: true
         type: string
@@ -18,63 +21,171 @@ permissions:
 jobs:
   build:
     name: 检查源码并打包
+    outputs:
+      hosts: ${{ steps.sdk.outputs.hosts }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      package_name: ${{ steps.metadata.outputs.package_name }}
     runs-on: ubuntu-latest
-    env:
-      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.ref_type == 'tag' && '0' || '1' }}
+
+      - name: 确认发版提交已进入默认分支
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: git merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/$DEFAULT_BRANCH"
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        if: hashFiles('frontend/package.json') != ''
+        with:
+          node-version: "22"
+
+      - name: 检查并构建前端（可选）
+        if: hashFiles('frontend/package.json') != ''
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+          npm test
 
       - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
         with:
-          # 与固定宿主勾选的规则版本一致（宿主 reusable 工作流同版本）。
           version: "0.13.13"
           python-version: "3.12"
 
-      # 与宿主 dev 依赖锁定的 ruff 版本一致，避免格式口径漂移。
       - name: 独立检查 Python 风格（不解析宿主依赖）
         run: |
           uvx ruff@0.16.8 check src tests scripts
           uvx ruff@0.16.8 format --check src tests scripts
 
-      # 只构建 wheel：合规证据、市场索引与发行核对都以 wheel 的 SHA-256 为准，
-      # sdist 没有对应的检查产物，混在一起发布等于绕开同一制品保证。
-      - name: 构建 wheel
-        run: uv build --wheel --out-dir dist
-
-      - name: 校验发行元数据
-        run: uvx twine@7.0.0 check --strict dist/*.whl
-
-      - name: 确认发布标签与包版本一致
-        if: github.ref_type == 'tag'
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
+      - name: 构建并检查源码包和 wheel
         run: |
-          uv run --no-project python - <<'PY'
+          uv build --out-dir dist
+          uvx twine@7.0.0 check --strict dist/*
+
+      - name: 核对发行包身份与发布标签
+        id: metadata
+        shell: bash
+        run: |
+          uv run --no-project python - <<'PYCODE'
           import os
+          import tarfile
           import tomllib
+          from email.parser import BytesParser
           from pathlib import Path
+          from zipfile import ZipFile
 
-          version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
-          if os.environ["RELEASE_TAG"] != f"v{version}":
-              raise SystemExit("发布标签必须与 pyproject.toml 的版本一致")
-          PY
+          project = tomllib.loads(Path("pyproject.toml").read_text("utf-8"))["project"]
+          [wheel] = Path("dist").glob("*.whl")
+          [sdist] = Path("dist").glob("*.tar.gz")
+          with ZipFile(wheel) as archive:
+              [metadata] = [p for p in archive.namelist() if p.endswith(".dist-info/METADATA")]
+              wheel_info = BytesParser().parsebytes(archive.read(metadata))
+          with tarfile.open(sdist) as archive:
+              [metadata] = [p for p in archive.getnames() if p.count("/") == 1 and p.endswith("/PKG-INFO")]
+              source_info = BytesParser().parsebytes(archive.extractfile(metadata).read())
+          name, version = project["name"], project["version"]
+          for info in (source_info, wheel_info):
+              if (info["Name"], info["Version"]) != (name, version):
+                  raise SystemExit("源码包和 wheel 的发行名、版本必须与 pyproject.toml 一致")
+          if os.environ["GITHUB_REF_TYPE"] == "tag" and os.environ["GITHUB_REF_NAME"] != f"v{version}":
+              raise SystemExit(f"发布标签必须等于 v{version}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"package_name={name}", file=output)
+          PYCODE
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - name: 按发行包中的 auto-mas-core 声明选择 SDK 标签
+        id: sdk
+        run: |
+          uv run --no-project --with packaging==25.0 python - <<'PYCODE'
+          import json
+          import os
+          import re
+          import subprocess
+          import tomllib
+          from email.parser import BytesParser
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          from packaging.requirements import Requirement
+          from packaging.utils import canonicalize_name
+          from packaging.version import Version
+
+          [wheel] = Path("dist").glob("*.whl")
+          with ZipFile(wheel) as archive:
+              [path] = [p for p in archive.namelist() if p.endswith(".dist-info/METADATA")]
+              metadata = BytesParser().parsebytes(archive.read(path))
+
+          def sdk_requirements(dependencies):
+              return {
+                  req for req in map(Requirement, dependencies)
+                  if canonicalize_name(req.name) == "auto-mas-core"
+              }
+
+          requirements = sdk_requirements(metadata.get_all("Requires-Dist", []))
+          project = tomllib.loads(Path("pyproject.toml").read_text("utf-8"))["project"]
+          if "dependencies" in project and sdk_requirements(project["dependencies"]) != requirements:
+              raise SystemExit("wheel 中的 SDK 依赖与 pyproject.toml 不符")
+
+          # 同一组宿主必须同时满足 Windows 和 Linux 的有效依赖。
+          constraints = set()
+          for system, platform, machine, name in (
+              ("Windows", "win32", "AMD64", "nt"), ("Linux", "linux", "x86_64", "posix")
+          ):
+              env = dict(platform_system=system, sys_platform=platform, platform_machine=machine, os_name=name)
+              active = [req for req in requirements if not req.marker or req.marker.evaluate(env)]
+              if not active or any(req.url or not req.specifier for req in active):
+                  raise SystemExit(f"{system} 缺少可解析的 auto-mas-core 版本约束")
+              constraints.update(req.specifier for req in active)
+
+          # 只从官方 SDK 标签取版本和提交。解析一次，后续全部按同一批 SHA 验收。
+          output = subprocess.check_output([
+              "git", "ls-remote", "--tags", "--refs",
+              "https://github.com/AUTO-MAS-Project/AUTO-MAS.git", "refs/tags/sdk/v*",
+          ], text=True)
+          candidates = {}
+          for line in output.splitlines():
+              sha, ref = line.split()
+              if not re.fullmatch(r"[0-9a-f]{40}", sha):
+                  raise SystemExit(f"无效宿主提交 {sha}")
+              version = Version(ref.removeprefix("refs/tags/sdk/v"))
+              if all(spec.contains(version, prereleases=True) for spec in constraints):
+                  if candidates.setdefault(version, sha) != sha:
+                      raise SystemExit(f"SDK {version} 存在冲突标签")
+          if not candidates:
+              spec = ", ".join(sorted(map(str, requirements)))
+              raise SystemExit(f"找不到满足 {spec} 的 SDK 标签，请核对声明或主仓同步记录")
+          hosts = [
+              {"version": str(v), "sha": candidates[v]}
+              for v in sorted({min(candidates), max(candidates)})
+          ]
+          print("验收宿主", hosts)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print("hosts=" + json.dumps(hosts), file=output)
+          PYCODE
+
+      - id: upload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ inputs.artifact_name }}
-          path: dist/*.whl
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
           if-no-files-found: error
           retention-days: 7
 
   smoke:
-    name: Windows 宿主安装后冒烟
+    name: Windows 宿主 SDK ${{ matrix.host.version }} 安装后冒烟
     needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        host: ${{ fromJSON(needs.build.outputs.hosts) }}
     runs-on: windows-latest
-    env:
-      PYTHONUTF8: "1"
-      PYTHONIOENCODING: utf-8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,7 +194,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: AUTO-MAS-Project/AUTO-MAS
-          ref: ${{ inputs.host_ref }}
+          ref: ${{ matrix.host.sha }}
           path: host
           persist-credentials: false
 
@@ -99,21 +210,14 @@ jobs:
           name: ${{ inputs.artifact_name }}
           path: dist
 
-      - name: 安装锁定的真实宿主环境与同一份 wheel
+      - name: 安装锁定的真实宿主环境、验证同一份 wheel
         shell: pwsh
         run: |
           uv sync --locked --group dev --project host
           $wheels = @(Get-ChildItem -LiteralPath dist -Filter '*.whl' -File)
           if ($wheels.Count -ne 1) { throw '应恰好下载一个已构建的 wheel' }
           uv pip install --no-deps --python host/.venv/Scripts/python.exe $wheels[0].FullName
-
-      # M7A_TEST_INSTALLED_WHEEL=1 让 conftest 不再把 src/ 插到 sys.path，
-      # 回归针对实际安装的 wheel，而不是工作区源码。
-      - name: 对已安装 wheel 运行离线回归
-        shell: pwsh
-        env:
-          AUTO_MAS_HOST_SOURCE: ${{ github.workspace }}/host
-          M7A_TEST_INSTALLED_WHEEL: "1"
-          PYTHONPATH: ${{ github.workspace }}/host;${{ github.workspace }}/host/plugins/auto_mas_core/src
-        run: |
+          $hostRoot = (Resolve-Path host).Path
+          $sdkRoot = Join-Path $hostRoot 'plugins/auto_mas_core/src'
+          $env:PYTHONPATH = ($hostRoot, $sdkRoot) -join [IO.Path]::PathSeparator
           uv run --project host --frozen --no-sync python -m pytest tests -q
