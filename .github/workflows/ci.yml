@@ -1,0 +1,39 @@
+name: 插件构建与合规检查
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [main, master, dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plugin-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-wheel:
+    uses: ./.github/workflows/build-wheel.yml
+    with:
+      artifact_name: python-distributions
+
+  compliance:
+    # 作者自检。社区原生二进制与加壳、混淆代码的准入由市场维护方处理。
+    name: SDK ${{ matrix.host.version }} 合规检查
+    needs: build-wheel
+    strategy:
+      fail-fast: false
+      matrix:
+        host: ${{ fromJSON(needs.build-wheel.outputs.hosts) }}
+    uses: AUTO-MAS-Project/AUTO-MAS/.github/workflows/plugin-compliance-wheel-reusable.yml@eab657f2b237258c9d7c833af6767e3ae336d81b # 主仓 #2646，仅固定检查工作流
+    with:
+      wheel_artifact_name: python-distributions
+      expected_wheels: 1
+      report_per_host: true
+      host_sha: ${{ matrix.host.sha }}
+      enforcement: shadow
+      # 发布与演练在 publish.yml 中启用严格的发行包检查。
+      release_mode: false

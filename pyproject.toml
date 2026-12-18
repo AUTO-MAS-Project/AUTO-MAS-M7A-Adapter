@@ -20,11 +20,11 @@ keywords = [
 dependencies = ["auto-mas-core>=5.10.0b2.dev2,<6"]
 
 [project.urls]
-Changelog = "https://github.com/AUTO-MAS-Project/AUTO-MAS-M7A-Adapter/blob/main/CHANGELOG.md"
-Homepage = "https://github.com/AUTO-MAS-Project/AUTO-MAS-M7A-Adapter"
-Repository = "https://github.com/AUTO-MAS-Project/AUTO-MAS-M7A-Adapter"
-Documentation = "https://github.com/AUTO-MAS-Project/AUTO-MAS-M7A-Adapter/blob/main/README.md"
-Issues = "https://github.com/AUTO-MAS-Project/AUTO-MAS-M7A-Adapter/issues"
+Changelog = "https://github.com/AUTO-MAS-Project/auto-mas-plugin-script-m7a/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/AUTO-MAS-Project/auto-mas-plugin-script-m7a"
+Repository = "https://github.com/AUTO-MAS-Project/auto-mas-plugin-script-m7a"
+Documentation = "https://github.com/AUTO-MAS-Project/auto-mas-plugin-script-m7a/blob/main/README.md"
+Issues = "https://github.com/AUTO-MAS-Project/auto-mas-plugin-script-m7a/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
