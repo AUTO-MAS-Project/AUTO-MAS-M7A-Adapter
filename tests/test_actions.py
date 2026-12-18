@@ -213,7 +213,11 @@ async def test_trigger_result_surfaces_action_error_message(
             entry, group="Action", field="CheckUpdate", value=True
         )
         assert await background.get_group("config-triggers").drain(10)
-        result = config_manager.trigger_result(uid)
+        # 新宿主通过后台任务注册表提供相同的触发结果，旧 SDK 仍由配置管理器返回。
+        if hasattr(config_manager, "trigger_result"):
+            result = config_manager.trigger_result(uid)
+        else:
+            result = background.public_result(uid)
     finally:
         await config_manager.shutdown_triggers()
 
